@@ -22,8 +22,21 @@
 
 namespace ae {
 void ClientApiRegSafe::LoadFactory(MessageId message_id, ApiParser& parser) {
-  [[maybe_unused]] auto res = ExtendsApi::LoadExtend(message_id, parser);
-  assert(res);
+  switch (message_id) {
+    case GlobalApi::kMessageCode:
+      parser.Load<GlobalApi>(*this);
+      break;
+    default:
+      if (!ExtendsApi::LoadExtend(message_id, parser)) {
+        assert(false);
+      }
+      break;
+  }
 }
+
+void ClientApiRegSafe::Execute(GlobalApi&& message, ApiParser& parser) {
+  parser.Context().MessageNotify(std::move(message));
+}
+
 }  // namespace ae
 #endif
