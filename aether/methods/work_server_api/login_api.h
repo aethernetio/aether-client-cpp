@@ -29,22 +29,22 @@ class LoginApi : public ApiClass {
 
   // starts a new  stream from ClientApi to AuthorizedApi with CryptoStream
   struct LoginByUid : public Message<LoginByUid> {
-    static constexpr auto kMessageCode = 3;
+    static constexpr auto kMessageCode = 6;
 
-    AE_REFLECT_MEMBERS(stream_id, uid)
+    AE_REFLECT_MEMBERS(uid, data)
 
-    StreamId stream_id;
     Uid uid;
+    DataBuffer data;
   };
 
   // starts a new  stream from ClientApi to AuthorizedApi with CryptoStream
   struct LoginByAlias : public Message<LoginByAlias> {
-    static constexpr auto kMessageCode = 4;
+    static constexpr auto kMessageCode = 7;
 
-    AE_REFLECT_MEMBERS(ephemeral_uid, stream_id)
+    AE_REFLECT_MEMBERS(alias, data)
 
-    Uid ephemeral_uid;
-    StreamId stream_id;
+    Uid alias;
+    DataBuffer data;
   };
 
   void Pack(LoginByUid&& message, ApiPacker& packer);
