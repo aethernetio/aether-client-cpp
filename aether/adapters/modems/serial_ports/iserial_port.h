@@ -32,8 +32,10 @@ struct SerialInit {
 
 using DataBuffer = std::vector<uint8_t>;
 
-class ISerialPort {
+class ISerialPort{
+
   public:
+   ISerialPort()  = default;
    virtual ~ISerialPort() = default;
    
    virtual void WriteData(const DataBuffer& data) = 0;
