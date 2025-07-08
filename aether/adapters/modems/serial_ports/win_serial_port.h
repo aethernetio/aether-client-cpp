@@ -17,15 +17,17 @@
 #ifndef AETHER_ADAPTERS_MODEMS_SERIAL_PORTS_WIN_SERIAL_PORT_H_
 #define AETHER_ADAPTERS_MODEMS_SERIAL_PORTS_WIN_SERIAL_PORT_H_
 
-#if defined _WIN32
+# if defined _WIN32
 
-#include <vector>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <memory>
+# include <vector>
+# include <optional>
+# include <stdexcept>
+# include <string>
+# include <memory>
 
-#include "aether/adapters/modems/serial_ports/iserial_port.h"
+# include "aether/adapters/modems/serial_ports/iserial_port.h"
+
+# define WIN_SERIAL_PORT_ENABLED 1
 
 namespace ae {
 class WINSerialPort : public ISerialPort{
