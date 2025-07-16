@@ -30,7 +30,7 @@ class WinTcpSocket final : public WinSocket {
 
  public:
   WinTcpSocket();
-  ~WinTcpSocket();
+  ~WinTcpSocket() override;
 
   ConnectionState Connect(IpAddressPort const& destination) override;
   ConnectionState GetConnectionState() override;
