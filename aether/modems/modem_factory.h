@@ -14,12 +14,11 @@
  * limitations under the License.
  */
 
-#ifndef AETHER_ADAPTERS_MODEMS_MODEM_FACTORY_H_
-#define AETHER_ADAPTERS_MODEMS_MODEM_FACTORY_H_
+#ifndef AETHER_MODEMS_MODEM_FACTORY_H_
+#define AETHER_MODEMS_MODEM_FACTORY_H_
 
 #include <memory>
 
-#include "aether/adapters/parent_modem.h"
 #include "aether/modems/imodem_driver.h"
 
 #define AE_MODEM_SIM7070_ENABLED 0
@@ -33,4 +32,4 @@ class ModemDriverFactory {
 };
 }  // namespace ae
 
-#endif  // AETHER_ADAPTERS_MODEMS_MODEM_FACTORY_H_
+#endif  // AETHER_MODEMS_MODEM_FACTORY_H_
