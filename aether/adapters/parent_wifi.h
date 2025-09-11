@@ -19,9 +19,9 @@
 
 #include <string>
 
-#include "aether/poller/poller.h"
-#include "aether/dns/dns_resolve.h"
+#include "aether/aether.h"
 #include "aether/adapters/adapter.h"
+
 
 namespace ae {
 class Aether;
