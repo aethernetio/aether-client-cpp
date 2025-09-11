@@ -21,10 +21,13 @@
 #include "aether/serial_ports/serial_port_types.h"
 
 namespace ae {
-  
-  struct LoraInit {
-  AE_REFLECT_MEMBERS(serial_init)
+
+struct LoraModuleInit {
+  AE_REFLECT_MEMBERS(serial_init, lora_adress, lora_channel, lora_config)
   SerialInit serial_init;
+  std::uint16_t lora_adress{0};
+  std::uint8_t lora_channel{0};
+  std::uint8_t lora_config{0};
 };
 
 }  // namespace ae
