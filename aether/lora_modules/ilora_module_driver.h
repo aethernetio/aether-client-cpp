@@ -20,7 +20,7 @@
 #include "aether/obj/obj.h"
 #include "aether/types/address.h"
 #include "aether/types/data_buffer.h"
-#include "aether/lora_modules/lora_driver_types.h"
+#include "aether/lora_modules/lora_module_driver_types.h"
 
 namespace ae {
 
