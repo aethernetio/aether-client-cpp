@@ -21,6 +21,7 @@
 
 #include "aether/lora_modules/ilora_module_driver.h"
 #include "aether/serial_ports/iserial_port.h"
+#include "aether/serial_ports/at_comm_support.h"
 
 namespace ae {
 
