@@ -22,6 +22,7 @@
 #include "aether/aether.h"
 #include "aether/poller/poller.h"
 #include "aether/dns/dns_resolve.h"
+#include "aether/channels/ethernet_channel.h"
 
 namespace ae {
 EthernetAccessPoint::EthernetAccessPoint(ObjPtr<Aether> aether,
@@ -35,11 +36,15 @@ EthernetAccessPoint::EthernetAccessPoint(ObjPtr<Aether> aether,
 
 std::vector<ObjPtr<Channel>> EthernetAccessPoint::GenerateChannels(
     std::vector<UnifiedAddress> const& endpoints) {
+  Aether::ptr aether = aether_;
+  DnsResolver::ptr resolver = dns_resolver_;
+  IPoller::ptr poller = poller_;
+
   std::vector<ObjPtr<Channel>> channels;
-  auto self_ptr = ObjPtr{MakePtrFromThis(this)};
+  channels.reserve(endpoints.size());
   for (auto const& address : endpoints) {
-    channels.emplace_back(domain_->CreateObj<Channel>(self_ptr));
-    channels.back()->address = address;
+    channels.emplace_back(
+        domain_->CreateObj<EthernetChannel>(aether, resolver, poller, address));
   }
   return channels;
 }

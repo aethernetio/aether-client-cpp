@@ -16,6 +16,9 @@
 
 #include "aether/channels/ethernet_channel.h"
 
+#include <limits>
+#include <utility>
+
 #include "aether/memory.h"
 #include "aether/actions/action.h"
 #include "aether/types/state_machine.h"
@@ -25,59 +28,10 @@
 #include "aether/poller/poller.h"
 #include "aether/dns/dns_resolve.h"
 
-// IWYU pragma: begin_keeps
-#include "aether/transport/low_level/tcp/tcp.h"
-#include "aether/transport/low_level/udp/udp.h"
-// IWYU pragma: end_keeps
+#include "aether/channels/ethernet_transport_builder.h"
 
 namespace ae {
 namespace ethernet_access_point_internal {
-class EthernetTransportBuilder final : public ITransportStreamBuilder {
- public:
-  EthernetTransportBuilder(ActionContext action_context,
-                           IPoller::ptr const& poller,
-                           IpAddressPortProtocol address_port_protocol)
-      : action_context_{action_context},
-        poller_{poller},
-        address_port_protocol_{std::move(address_port_protocol)} {}
-
-  std::unique_ptr<ByteIStream> BuildTransportStream() override {
-    switch (address_port_protocol_.protocol) {
-      case Protocol::kTcp:
-        return BuildTcp();
-      case Protocol::kUdp:
-        return BuildUdp();
-      default:
-        assert(false);
-        return nullptr;
-    }
-  }
-
- private:
-  std::unique_ptr<ByteIStream> BuildTcp() {
-#if defined COMMON_TCP_TRANSPORT_ENABLED
-    IPoller::ptr poller = poller_.Lock();
-    return make_unique<TcpTransport>(action_context_, poller,
-                                     address_port_protocol_);
-#else
-    static_assert(false, "No transport enabled");
-#endif
-  }
-
-  std::unique_ptr<ByteIStream> BuildUdp() {
-#if defined COMMON_UDP_TRANSPORT_ENABLED
-    IPoller::ptr poller = poller_.Lock();
-    return make_unique<UdpTransport>(action_context_, poller,
-                                     address_port_protocol_);
-#else
-    static_assert(false, "No transport enabled");
-#endif
-  }
-
-  ActionContext action_context_;
-  PtrView<IPoller> poller_;
-  IpAddressPortProtocol address_port_protocol_;
-};
 
 class EthernetTransportBuilderAction final : public TransportBuilderAction {
  public:
@@ -117,7 +71,9 @@ class EthernetTransportBuilderAction final : public TransportBuilderAction {
     return {};
   }
 
-  std::vector<std::unique_ptr<ITransportStreamBuilder>> builders() override;
+  std::vector<std::unique_ptr<ITransportStreamBuilder>> builders() override {
+    return std::move(transport_builders_);
+  }
 
  private:
 #if AE_SUPPORT_CLOUD_DNS
@@ -126,6 +82,7 @@ class EthernetTransportBuilderAction final : public TransportBuilderAction {
                    [this](IpAddressPortProtocol const& ip_address) {
                      ip_addresses_.push_back(ip_address);
                      state_ = State::kBuildersCreate;
+                     Action::Trigger();
                    },
                    [this](NameAddress const& name_address) {
                      auto dns_resolver = resolver_.Lock();
@@ -137,21 +94,26 @@ class EthernetTransportBuilderAction final : public TransportBuilderAction {
                              OnResult{[this](auto& action) {
                                ip_addresses_ = std::move(action.addresses);
                                state_ = State::kBuildersCreate;
+                               Action::Trigger();
                              }},
                              OnError {
-                               [this]() { state_ = State::kFailed; }
+                               [this]() {
+                                 state_ = State::kFailed;
+                                 Action::Trigger();
+                               }
                              }});
                    }},
                address_);
   }
 #else
   void ResolveAddress() {
-    std::visit(
+    std::visitr(
         reflect::OverrideFunc{[this](IpAddressPortProtocol const& ip_address) {
           ip_addresses_.push_back(ip_address);
-          state_ = State::kBuildersCreate;
         }},
         address_);
+    state_ = State::kBuildersCreate;
+    Action::Trigger();
   }
 #endif
 
@@ -164,6 +126,7 @@ class EthernetTransportBuilderAction final : public TransportBuilderAction {
       transport_builders_.push_back(std::move(builder));
     }
     state_ = State::kBuildersCreated;
+    Action::Trigger();
   }
 
   ActionContext action_context_;
@@ -176,6 +139,39 @@ class EthernetTransportBuilderAction final : public TransportBuilderAction {
   Subscription address_resolve_sub_;
 };
 }  // namespace ethernet_access_point_internal
+
+EthernetChannel::EthernetChannel(ObjPtr<Aether> aether,
+                                 ObjPtr<DnsResolver> dns_resolver,
+                                 ObjPtr<IPoller> poller, UnifiedAddress address,
+                                 Domain* domain)
+    : Channel{std::move(address), domain},
+      aether_{std::move(aether)},
+      poller_{std::move(poller)},
+      dns_resolver_{std::move(dns_resolver)} {
+  // fill transport properties
+  auto protocol = std::visit([](auto&& adr) { return adr.protocol; }, address);
+
+  switch (protocol) {
+    case Protocol::kTcp: {
+      transport_properties_.connection_type = ConnectionType::kConnectionFull;
+      transport_properties_.max_packet_size =
+          std::numeric_limits<std::uint32_t>::max();
+      transport_properties_.rec_packet_size = 1500;
+      transport_properties_.reliability = Reliability::kReliable;
+      break;
+    }
+    case Protocol::kUdp: {
+      transport_properties_.connection_type = ConnectionType::kConnectionLess;
+      transport_properties_.max_packet_size = 1200;
+      transport_properties_.rec_packet_size = 1200;
+      transport_properties_.reliability = Reliability::kUnreliable;
+      break;
+    }
+    default:
+      // protocol is not supported
+      assert(false);
+  }
+}
 
 ActionPtr<TransportBuilderAction> EthernetChannel::TransportBuilder() {
   DnsResolver::ptr dns_resolver = dns_resolver_;

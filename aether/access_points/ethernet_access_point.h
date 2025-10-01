@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#ifndef AETHER_ACCESS_POINTS_ETHERNET_ACCESS_POINT_H_
+#define AETHER_ACCESS_POINTS_ETHERNET_ACCESS_POINT_H_
+
 #include "aether/access_points/access_point.h"
 
 #include "aether/obj/obj.h"
@@ -44,3 +47,5 @@ class EthernetAccessPoint : public AccessPoint {
   Obj::ptr dns_resolver_;
 };
 }  // namespace ae
+
+#endif  // AETHER_ACCESS_POINTS_ETHERNET_ACCESS_POINT_H_
