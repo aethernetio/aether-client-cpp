@@ -18,7 +18,9 @@
 
 namespace ae {
 ClientRootApi::ClientRootApi(ProtocolContext& protocol_context)
-    : ReturnResultApiImpl{protocol_context} {}
+    : ApiClass{protocol_context},
+      ReturnResultApi{protocol_context},
+      ApiClassImpl{protocol_context} {}
 
 void ClientRootApi::SendSafeApiData(ApiParser&, DataBuffer data) {
   send_safe_api_data_event.Emit(std::move(data));
