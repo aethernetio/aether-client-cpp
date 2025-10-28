@@ -17,6 +17,7 @@
 #ifndef AETHER_ACCESS_POINTS_MODEM_ACCESS_POINT_H_
 #define AETHER_ACCESS_POINTS_MODEM_ACCESS_POINT_H_
 
+#include "aether/obj/obj.h"
 #include "aether/actions/action.h"
 #include "aether/actions/action_ptr.h"
 #include "aether/types/state_machine.h"
