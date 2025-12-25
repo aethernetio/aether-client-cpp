@@ -87,6 +87,9 @@ void LwipSocket::Poll() {
 void LwipSocket::OnPollerEvent(PollerEvent const& event) {
   AE_TELED_DEBUG("Poll event desc={},event={}", event.descriptor,
                  event.event_type);
+  if (socket_ == kInvalidSocket) {
+    return;
+  }
   if (event.descriptor != socket_) {
     return;
   }
@@ -120,6 +123,7 @@ void LwipSocket::OnReadEvent() {
     if (recv_data_cb_) {
       recv_data_cb_(buffer);
     }
+  return;
   }
 }
 
@@ -158,6 +162,7 @@ std::optional<std::size_t> LwipSocket::Receive(Span<std::uint8_t> buffer) {
 std::optional<int> LwipSocket::GetSocketError() {
   auto lock = std::scoped_lock{socket_lock_};
   int err{};
+
   socklen_t len = sizeof(len);
   if (getsockopt(socket_, SOL_SOCKET, SO_ERROR, static_cast<void*>(&err),
                  &len) != 0) {
