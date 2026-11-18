@@ -4,6 +4,7 @@
 #include <chrono>
 #include <map>
 #include <thread>
+#include <vector>
 #include "aether/config.h"
 #if AE_SUPPORT_P2P
 #  include "aether-objects/domain_storage/ram_domain_storage.h"
@@ -11,6 +12,7 @@
 #  include "aether/adapter_registry.h"
 #  include "aether/aether.h"
 #  include "aether/client.h"
+#  include "aether/connection_manager/client_cloud_manager.h"
 #  include "aether/crypto.h"
 #  include "aether/crypto/key_gen.h"
 #  include "aether/env.h"
@@ -19,6 +21,8 @@
 #  include "aether/peer/peer_protocol.h"
 #  include "aether/peer/peer_transport.h"
 #  include "aether/peer/peer_udp.h"
+#  include "aether/peer/peer_write_action.h"
+#  include "aether/peer/rendezvous_client.h"
 #  include "aether/streams/stream_hierarchy.h"
 namespace ae::test_peer {
 struct Authority {
@@ -177,6 +181,112 @@ void test_MalformedPacketsAreRejected() {
   wire.push_back(0);
   TEST_ASSERT_FALSE(PeerRootApi::Parse(wire).has_value());
 }
+
+class SignalStream final : public ByteIStream {
+ public:
+  explicit SignalStream(AeContext context)
+      : context_{context},
+        output_{context},
+        updated_{context},
+        writes_{context} {}
+  WriteAction& Write(DataBuffer&& wire) override {
+    auto* action = writes_.Create(context_, true);
+    if (!action) {
+      throw std::runtime_error("Test signaling capacity exceeded");
+    }
+    send(std::move(wire));
+    return *action;
+  }
+  StreamInfo stream_info() const override {
+    return {1000, 16000, false, LinkState::kLinked, true};
+  }
+  StreamUpdateEvent const& stream_update_event() override { return updated_; }
+  OutDataEvent const& out_data_event() override { return output_; }
+  void Restream() override {}
+  void Receive(DataBuffer const& wire) { output_.Emit(wire); }
+  std::function<void(DataBuffer)> send;
+
+ private:
+  AeContext context_;
+  OutDataEvent output_;
+  StreamUpdateEvent updated_;
+  ActionPool<AeContext, PeerWriteAction, 128> writes_;
+};
+void test_IncomingAuthenticatedPingsDoNotHideMissingPongs() {
+  Authority ca;
+  auto a = ca.Issue(), b = ca.Issue();
+  Context context;
+  PeerSettings settings;
+  settings.app_id = RandomPeerToken();
+  settings.discovery = false;
+  PeerTransport transport{AeContext{context}, a, settings, ca.root.public_key};
+  PeerUdp remote{Address{IpV4Addr{{127, 0, 0, 1}}}, 0};
+  transport.Connect(
+      {b.certificate.uid, {Address{IpV4Addr{{127, 0, 0, 1}}}, remote.port()}});
+  struct Responder {
+    AddressPort endpoint;
+    std::unique_ptr<PeerHandshake> session;
+  };
+  std::map<Uid, Responder> responders;
+  auto next_ping = std::chrono::steady_clock::now();
+  std::uint64_t probe{};
+  auto pump = [&] {
+    while (auto datagram = remote.Receive()) {
+      auto packet = PeerRootApi::Parse(datagram->data);
+      if (!packet) {
+        continue;
+      }
+      auto found = responders.find(packet->header.token);
+      if (found == responders.end()) {
+        if (packet->method != PeerMethod::kHello) {
+          continue;
+        }
+        found =
+            responders
+                .emplace(packet->header.token,
+                         Responder{datagram->source,
+                                   std::make_unique<PeerHandshake>(
+                                       b, ca.root.public_key, packet->header,
+                                       false, a.certificate.uid)})
+                .first;
+      }
+      auto& response = found->second;
+      if (!response.session->ready()) {
+        auto reply = response.session->Receive(*packet);
+        if (reply) {
+          remote.Send(response.endpoint, PeerRootApi::Pack(*reply));
+        }
+      } else {
+        // Deliberately consume every request without producing any Pong.
+        response.session->Unprotect(*packet);
+      }
+    }
+    if (std::chrono::steady_clock::now() >= next_ping) {
+      next_ping += std::chrono::milliseconds{200};
+      for (auto& [token, response] : responders) {
+        auto packet = response.session->Protect(
+            PeerSessionMethod::kPing,
+            PeerEncode(++probe, std::vector<PeerService>{}));
+        if (packet) {
+          remote.Send(response.endpoint, PeerRootApi::Pack(*packet));
+        }
+      }
+    }
+    context.scheduler.Update();
+    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+  };
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+  while (!transport.BestPath(b.certificate.uid) &&
+         std::chrono::steady_clock::now() < deadline) {
+    pump();
+  }
+  TEST_ASSERT_TRUE(transport.BestPath(b.certificate.uid).has_value());
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (std::chrono::steady_clock::now() < deadline) {
+    pump();
+  }
+  TEST_ASSERT_FALSE(transport.BestPath(b.certificate.uid).has_value());
+}
 void test_RealUdpDirectConnectionOffline() {
   Authority ca;
   auto a = ca.Issue(), b = ca.Issue();
@@ -242,6 +352,51 @@ struct ClientFixture {
   }
   void Update() { context.scheduler().Update(); }
 };
+void test_RendezvousCloudLookupsReleaseTheirActionSlots() {
+  ClientFixture fixture;
+  auto client = fixture.Add(fixture.ca.Issue(), "lookups", RandomPeerToken());
+  auto manager = client->cloud_manager().Load();
+  auto cloud = client->cloud();
+  unsigned results{};
+  // Inject authenticated cloud updates without requiring an external server.
+  auto& updates = const_cast<ClientCloudManager::CloudUpdateEvent&>(
+      manager->cloud_update_event());
+  for (unsigned i = 0; i < 2 * ClientCloudManager::kGetCloudActionPoolCapacity;
+       ++i) {
+    auto uid = RandomPeerToken();
+    auto& request = manager->GetCloud(uid);
+    Subscription result =
+        request.result_event().Subscribe([&](auto const&) { ++results; });
+    Result<Cloud::ptr const&, int> response =
+        i % 2 ? Result<Cloud::ptr const&, int>{Error{-1}}
+              : Result<Cloud::ptr const&, int>{Ok<Cloud::ptr const&>{cloud}};
+    updates.Emit(uid, response);
+    TEST_ASSERT_TRUE(request.is_finished());
+    updates.Emit(uid, response);
+    TEST_ASSERT_EQUAL_UINT(i + 1, results);
+    fixture.Update();
+  }
+  std::vector<std::pair<Uid, GetCloudAction*>> pending;
+  for (unsigned i = 0; i < ClientCloudManager::kGetCloudActionPoolCapacity;
+       ++i) {
+    auto uid = RandomPeerToken();
+    auto* request = manager->TryGetCloud(uid);
+    TEST_ASSERT_NOT_NULL(request);
+    pending.emplace_back(uid, request);
+  }
+  auto delayed = RandomPeerToken();
+  TEST_ASSERT_NULL(manager->TryGetCloud(delayed));
+  for (auto const& [uid, request] : pending) {
+    updates.Emit(uid, Error{-1});
+    TEST_ASSERT_TRUE(request->is_finished());
+  }
+  fixture.Update();
+  auto* retried = manager->TryGetCloud(delayed);
+  TEST_ASSERT_NOT_NULL(retried);
+  updates.Emit(delayed, Error{-1});
+  TEST_ASSERT_TRUE(retried->is_finished());
+  fixture.Update();
+}
 AddressPort LoopbackEndpoint(PeerTransport& transport) {
   for (auto const& endpoint : transport.listen_endpoints()) {
     if (endpoint.address == Address{IpV4Addr{{127, 0, 0, 1}}}) {
@@ -611,12 +766,14 @@ int main() {
   RUN_TEST(test_DeliveryDeduplicatesAcrossRoutes);
   RUN_TEST(test_MalformedPacketsAreRejected);
   RUN_TEST(test_RealUdpDirectConnectionOffline);
+  RUN_TEST(test_IncomingAuthenticatedPingsDoNotHideMissingPongs);
   RUN_TEST(test_HandshakeRetransmissionsAreIdempotent);
   RUN_TEST(test_TransportCanBeDestroyedFromReceiveCallback);
   RUN_TEST(test_NoBackupsPreservesReciprocalSessions);
   RUN_TEST(test_DataReorderedBeforeFinalConfirmationDoesNotBreakHandshake);
   RUN_TEST(test_RttThenLossSelectsPathAndRecoversFromBlackout);
   RUN_TEST(test_ExistingStreamsOverAuthenticatedUdpAndIndependentChildren);
+  RUN_TEST(test_RendezvousCloudLookupsReleaseTheirActionSlots);
   RUN_TEST(test_HierarchyAndIdentityPersistAndRestore);
   RUN_TEST(test_StorageIntentFailsExplicitlyUntilProviderImplemented);
 #  if AE_SUPPORT_LAN

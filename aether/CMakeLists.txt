@@ -21,6 +21,8 @@ list(APPEND aether_srcs
             "peer/peer_udp.cpp"
             "peer/peer_transport.cpp"
             "peer/peer_identity.cpp"
+            "peer/rendezvous_protocol.cpp"
+            "peer/rendezvous_client.cpp"
             "streams/stream_hierarchy.cpp"
             "aether_app.cpp"
             "aether.cpp"
