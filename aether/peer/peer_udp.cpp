@@ -171,7 +171,8 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
       discovery ? 512 * 1024 : AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES;
   [[maybe_unused]] auto const effective =
       udp_socket_internal::ConfigureReceiveBuffer(impl_->socket, receive_buffer);
-  int const send_buffer = std::max<int>(AE_SOCKET_SEND_BUFFER_BYTES, 512 * 1024);
+  int const send_buffer = std::max<int>(
+      AE_SOCKET_SEND_BUFFER_BYTES, discovery ? 512 * 1024 : 8 * 1024 * 1024);
   if (!set(SOL_SOCKET, SO_SNDBUF, send_buffer) &&
       !set(SOL_SOCKET, SO_SNDBUF, AE_SOCKET_SEND_BUFFER_BYTES)) {
     throw std::runtime_error("Cannot set peer send buffer");

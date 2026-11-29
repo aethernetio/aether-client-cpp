@@ -53,16 +53,10 @@ class WinUdpSocket final : public WinSocket {
     OVERLAPPED overlapped{};
     DataBuffer data;
     ConcurrentSendHandle state;
-    bool was_pending{};
   };
   std::array<ConcurrentSendSlot, 8> concurrent_sends_{};
   std::size_t concurrent_limit_{1};
   std::size_t concurrent_active_{0};
-  std::size_t peak_active_{}, pending_active_{}, peak_pending_{};
-  std::size_t large_active_{}, large_pending_{}, peak_large_{},
-      peak_large_pending_{};
-  std::uint64_t large_posted_{};
-  std::uint64_t posted_{}, completed_{}, failed_{};
 };
 }  // namespace ae
 #endif
