@@ -217,7 +217,7 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
 }
 
 void RateController::Update(TimePoint now, Duration local_queue_age,
-                            bool lower_blocked, SendDemand demand) {
+                            bool lower_blocked, bool sender_active) {
   if (!valid_) {
     return;
   }
@@ -228,7 +228,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   now = latest_time_;
   last_queue_age_ = local_queue_age;
   RefreshWindow(now);
-  if (demand == SendDemand::kIdle) {
+  if (!sender_active) {
     feedback_expected_since_.reset();
   } else if (!feedback_expected_since_) {
     // A new burst gets a full feedback timeout, even after a long pause.
@@ -240,6 +240,14 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   metrics_.feedback_stale = rate_controller_internal::Elapsed(
       now, feedback_reference, config_.feedback_timeout);
   RefreshConstraints(local_queue_age);
+  // The last flight can expire between control steps. Respond to an actual
+  // missing ACK once as soon as its timeout elapses.
+  if (sender_active && metrics_.feedback_stale && !stale_reduced_) {
+    DecreaseRate(2);
+    last_decrease_at_ = now;
+    last_rate_change_at_ = now;
+    stale_reduced_ = true;
+  }
   if (!rate_controller_internal::Elapsed(now, last_control_at_,
                                          config_.control_interval)) {
     return;
@@ -267,14 +275,6 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
 
   if (metrics_.feedback_stale) {
     healthy_intervals_ = 0;
-    // A stalled peer is one observation, not repeated independent congestion.
-    // Stop further probing and reduce once until genuine feedback resumes.
-    if (demand != SendDemand::kIdle && !stale_reduced_) {
-      DecreaseRate(2);
-      last_decrease_at_ = now;
-      last_rate_change_at_ = now;
-      stale_reduced_ = true;
-    }
     return;
   }
   auto const fresh_loss =
@@ -314,8 +314,8 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
       latest_latency_.count() <=
           static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5;
 
-  if (demand != SendDemand::kBacklogged || !healthy_loss || !healthy_delay ||
-      !new_outcomes || lower_blocked || metrics_.history_limited ||
+  if (!sender_active || !healthy_loss || !healthy_delay || !new_outcomes ||
+      lower_blocked || metrics_.history_limited ||
       metrics_.feedback_incomplete) {
     healthy_intervals_ = 0;
     return;
