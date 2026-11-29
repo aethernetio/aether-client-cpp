@@ -21,6 +21,9 @@
 #  include <ws2def.h>
 #  include <ws2ipdef.h>
 #  include <ws2tcpip.h>
+#  include <algorithm>
+#  include <cstdio>
+#  include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 #  if AE_BENCH_TCP_PROXY
 #    include <cstdlib>
 #    include <cstring>
@@ -82,11 +85,210 @@ WinUdpSocket::WinUdpSocket(Ptr<IPoller> const& poller)
     return;
   }
 
+  // Dedicated completion events also permit draining cancellation during
+  // shutdown.
+  concurrent_limit_ = udp_send_experiment::ActiveLimit();
+  recv_overlapped_.hEvent = WSACreateEvent();
+  if (recv_overlapped_.hEvent == WSA_INVALID_EVENT) return;
+  for (std::size_t i = 0; i < concurrent_limit_; ++i) {
+    concurrent_sends_[i].overlapped.hEvent = WSACreateEvent();
+    if (concurrent_sends_[i].overlapped.hEvent == WSA_INVALID_EVENT) return;
+  }
   created = true;
   socket_ = sock;
 }
 
-WinUdpSocket::~WinUdpSocket() = default;
+WinUdpSocket::~WinUdpSocket() {
+  Disconnect();
+  if (recv_overlapped_.hEvent != nullptr &&
+      recv_overlapped_.hEvent != WSA_INVALID_EVENT) {
+    WSACloseEvent(recv_overlapped_.hEvent);
+    recv_overlapped_.hEvent = nullptr;
+  }
+  for (auto& slot : concurrent_sends_) {
+    if (slot.overlapped.hEvent != nullptr &&
+        slot.overlapped.hEvent != WSA_INVALID_EVENT) {
+      WSACloseEvent(slot.overlapped.hEvent);
+    }
+  }
+}
+
+std::optional<std::size_t> WinUdpSocket::SendConcurrent(
+    Span<std::uint8_t> data, ConcurrentSendHandle& handle) {
+  if (handle != nullptr) {
+    auto const status = handle->status.load(std::memory_order_acquire);
+    if (status == 0) {
+      return 0;
+    }
+    return status == 1 ? std::optional{handle->transferred} : std::nullopt;
+  }
+  auto lock = std::scoped_lock{socket_lock_};
+  if (socket_ == INVALID_SOCKET) {
+    return std::nullopt;
+  }
+  if (concurrent_active_ >= concurrent_limit_) {
+    return 0;
+  }
+  auto const it =
+      std::find_if(concurrent_sends_.begin(), concurrent_sends_.end(),
+                   [](auto const& slot) { return !slot.state; });
+  assert(it != concurrent_sends_.end());
+  auto& slot = *it;
+  auto const event = slot.overlapped.hEvent;
+  slot.overlapped = OVERLAPPED{};
+  slot.overlapped.hEvent = event;
+  WSAResetEvent(event);
+  slot.data.assign(data.begin(), data.end());
+  slot.state = std::make_shared<ConcurrentSendState>();
+  handle = slot.state;
+  ++concurrent_active_;
+  slot.was_pending = false;
+  auto buffer = WSABUF{static_cast<ULONG>(slot.data.size()),
+                       reinterpret_cast<char*>(slot.data.data())};
+  auto const result =
+      WSASend(socket_, &buffer, 1, nullptr, 0, &slot.overlapped, nullptr);
+  auto const error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+
+  if (result == SOCKET_ERROR && error != WSA_IO_PENDING) {
+    --concurrent_active_;
+    ++failed_;
+    slot.state->status.store(2, std::memory_order_release);
+    slot.state.reset();
+    slot.data.clear();
+    return std::nullopt;
+  }
+  ++posted_;
+  peak_active_ = std::max(peak_active_, concurrent_active_);
+  if (slot.data.size() >= 900) {
+    ++large_posted_;
+    peak_large_ = std::max(peak_large_, ++large_active_);
+  }
+  if (error == WSA_IO_PENDING) {
+    slot.was_pending = true;
+    peak_pending_ = std::max(peak_pending_, ++pending_active_);
+    if (slot.data.size() >= 900) {
+      peak_large_pending_ = std::max(peak_large_pending_, ++large_pending_);
+    }
+  }
+  // Even synchronous success has an IOCP completion. Reuse the OVERLAPPED only
+  // after that notification, and report success only after it is consumed.
+  return 0;
+}
+
+void WinUdpSocket::PollEvent(LPOVERLAPPED overlapped) {
+  auto const it =
+      std::find_if(concurrent_sends_.begin(), concurrent_sends_.end(),
+                   [overlapped](auto const& slot) {
+                     return &slot.overlapped == overlapped;
+                   });
+  if (it == concurrent_sends_.end()) {
+    WinSocket::PollEvent(overlapped);
+    return;
+  }
+  {
+    auto lock = std::scoped_lock{socket_lock_};
+    auto& slot = *it;
+    if (!slot.state) {
+      return;
+    }
+    DWORD transferred = 0;
+    DWORD flags = 0;
+    auto const result = WSAGetOverlappedResult(socket_, &slot.overlapped,
+                                               &transferred, false, &flags);
+    if (!result && WSAGetLastError() == WSA_IO_INCOMPLETE) return;
+    auto const success = result != FALSE && transferred == slot.data.size();
+    slot.state->transferred = transferred;
+    slot.state->status.store(success ? 1u : 2u, std::memory_order_release);
+    --concurrent_active_;
+    if (slot.was_pending) --pending_active_;
+    if (slot.data.size() >= 900) {
+      --large_active_;
+      if (slot.was_pending) --large_pending_;
+    }
+    if (success)
+      ++completed_;
+    else
+      ++failed_;
+    slot.state.reset();
+    slot.data.clear();
+  }
+  OnWrite();
+}
+
+void WinUdpSocket::Disconnect() {
+  if (socket_ == INVALID_SOCKET) {
+    return;
+  }
+  // Remove waits for an in-progress poller callback. Do not hold socket_lock_
+  // while obtaining the poller's lock (callbacks take them in reverse order).
+  poller_->Remove(socket_);
+  auto lock = std::scoped_lock{socket_lock_};
+  for (auto& slot : concurrent_sends_) {
+    if (!slot.state) {
+      continue;
+    }
+    CancelIoEx(reinterpret_cast<HANDLE>(socket_), &slot.overlapped);
+    DWORD transferred = 0;
+    DWORD flags = 0;
+    auto const result = WSAGetOverlappedResult(socket_, &slot.overlapped,
+                                               &transferred, true, &flags);
+    auto const success = result != FALSE && transferred == slot.data.size();
+    slot.state->transferred = transferred;
+    slot.state->status.store(success ? 1u : 2u, std::memory_order_release);
+    --concurrent_active_;
+    if (slot.was_pending) --pending_active_;
+    if (success)
+      ++completed_;
+    else
+      ++failed_;
+    slot.state.reset();
+    slot.data.clear();
+  }
+  // A read may still own WinSocket's receive buffer after the poller callback
+  // has been removed. Drain that cancellation before destruction as well.
+  if (is_recv_pending_.load()) {
+    CancelIoEx(reinterpret_cast<HANDLE>(socket_), &recv_overlapped_);
+    DWORD transferred = 0;
+    DWORD flags = 0;
+    WSAGetOverlappedResult(socket_, &recv_overlapped_, &transferred, true,
+                           &flags);
+    is_recv_pending_ = false;
+  }
+
+  char directory[768]{};
+  auto const length = GetEnvironmentVariableA("AEROFILES_ADAPTIVE_TRACE_DIR",
+                                              directory, sizeof(directory));
+  if (length && length < sizeof(directory) && (posted_ || failed_)) {
+    char path[1024]{};
+    static std::atomic<unsigned> serial{};
+    std::snprintf(path, sizeof(path), "%s/udp-send-%lu-%u.csv", directory,
+                  GetCurrentProcessId(), ++serial);
+    std::FILE* file{};
+    if (fopen_s(&file, path, "w") == 0 && file) {
+      sockaddr_in peer{};
+      int peer_size = sizeof(peer);
+      char address[INET_ADDRSTRLEN]{};
+      if (getpeername(socket_, reinterpret_cast<sockaddr*>(&peer),
+                      &peer_size) == 0) {
+        InetNtopA(AF_INET, &peer.sin_addr, address, sizeof(address));
+      }
+      std::fprintf(file,
+                   "peer,port,limit,posted,completed,failed,peak_active,peak_"
+                   "iopending,posted_ge900,peak_active_ge900,peak_iopending_"
+                   "ge900\n%s,%u,%zu,%llu,%llu,%llu,%zu,%zu,%llu,%zu,%zu\n",
+                   address, static_cast<unsigned>(ntohs(peer.sin_port)),
+                   concurrent_limit_, static_cast<unsigned long long>(posted_),
+                   static_cast<unsigned long long>(completed_),
+                   static_cast<unsigned long long>(failed_), peak_active_,
+                   peak_pending_,
+                   static_cast<unsigned long long>(large_posted_), peak_large_,
+                   peak_large_pending_);
+      std::fclose(file);
+    }
+  }
+  closesocket(socket_);
+  socket_ = INVALID_SOCKET;
+}
 
 ISocket& WinUdpSocket::Connect(AddressPort const& destination,
                                ConnectedCb connected_cb) {

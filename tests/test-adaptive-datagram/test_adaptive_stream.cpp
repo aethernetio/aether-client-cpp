@@ -17,6 +17,8 @@
 #include <unity.h>
 
 #include <algorithm>
+#include <memory>
+#include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 #include <cstdint>
 #include <vector>
 
@@ -587,11 +589,130 @@ void test_P2pAdaptiveRejectsTcpAndMixedRouteFailover() {
   path.aggregated.is_reliable = true;
   TEST_ASSERT_FALSE(P2pAdaptiveDatagramStream::IsSupportedSendPath(path));
 }
+struct HeldDatagramStream final : ByteIStream {
+  struct HeldWrite final : WriteAction {
+    explicit HeldWrite(AeContext const& context) : WriteAction{context} {}
+    void Complete(Status status) {
+      if (!is_finished()) {
+        SetStatus(status);
+      }
+    }
+    void Stop() noexcept override {
+      ++stop_count;
+      Complete(Status::kStop);
+    }
+    unsigned stop_count{};
+  };
+
+  HeldDatagramStream(TestContext& context, TimePoint& now)
+      : context{&context}, now{&now}, updated{context}, output{context} {}
+  WriteAction& Write(DataBuffer&& data) override {
+    submissions.push_back(*now);
+    wire_sizes.push_back(data.size());
+    writes.push_back(std::make_unique<HeldWrite>(*context));
+    return *writes.back();
+  }
+  StreamInfo stream_info() const override {
+    return StreamInfo{1200, 1200, false, LinkState::kLinked, true};
+  }
+  StreamUpdateEvent const& stream_update_event() override { return updated; }
+  OutDataEvent const& out_data_event() override { return output; }
+  void Restream() override {}
+
+  TestContext* context;
+  TimePoint* now;
+  StreamUpdateEvent updated;
+  OutDataEvent output;
+  std::vector<std::unique_ptr<HeldWrite>> writes;
+  std::vector<TimePoint> submissions;
+  std::vector<std::size_t> wire_sizes;
+};
+
+struct HeldWriteFixture {
+  explicit HeldWriteFixture(Config config)
+      : lower{context, now}, stream{context, config, [this] { return now; }} {
+    stream.LinkOut(lower);
+  }
+  void Advance(Duration duration = 1ms) {
+    now += duration;
+    for (int i = 0; i < 4; ++i) {
+      context.Update(now);
+    }
+  }
+  static Config ConfigFor() {
+    Config config;
+    config.latency_target = 1s;
+    config.initial_rate_bytes_per_second = 1000000;
+    config.min_rate_bytes_per_second = 1000000;
+    config.max_rate_bytes_per_second = 1000000;
+    return config;
+  }
+  TestContext context;
+  TimePoint now{TimePoint{} + 1s};
+  HeldDatagramStream lower;
+  AdaptiveDatagramStream stream;
+};
+
+void test_BoundedLocalWritesReleaseCreditOnEachTerminal() {
+  auto const limit = udp_send_experiment::ActiveLimit();
+  HeldWriteFixture fixture{HeldWriteFixture::ConfigFor()};
+  std::vector<std::size_t> completed;
+  MultiSubscription subs;
+  for (std::size_t i = 0; i < limit + 2; ++i) {
+    auto& app_write =
+        fixture.stream.Write(DataBuffer(100, static_cast<std::uint8_t>(i)));
+    subs += app_write.status_event().Subscribe([&, i](WriteAction::Status s) {
+      if (s == WriteAction::Status::kSuccess) completed.push_back(i);
+    });
+    fixture.Advance();
+  }
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == limit);
+  TEST_ASSERT_TRUE(fixture.stream.statistics().queued == 2);
+  TEST_ASSERT_TRUE(completed.empty());
+  fixture.lower.writes.back()->Complete(WriteAction::Status::kSuccess);
+  fixture.Advance();
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == limit + 1);
+  TEST_ASSERT_TRUE(completed.size() == 1 && completed.front() == limit - 1);
+  // No end-to-end feedback has been sent; local credit and ACK credit differ.
+  TEST_ASSERT_TRUE(fixture.stream.statistics().in_flight == limit + 1);
+  auto const next = limit == 1 ? 1 : 0;
+  fixture.lower.writes[next]->Complete(WriteAction::Status::kSuccess);
+  fixture.Advance();
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == limit + 2);
+  for (auto& write : fixture.lower.writes)
+    write->Complete(WriteAction::Status::kSuccess);
+  TEST_ASSERT_TRUE(completed.size() == limit + 2);
+  TEST_ASSERT_TRUE(fixture.stream.statistics().sent == limit + 2);
+}
+
+void test_SlotWindowPreservesPacingAndUnlink() {
+  auto config = HeldWriteFixture::ConfigFor();
+  config.min_rate_bytes_per_second = config.initial_rate_bytes_per_second =
+      config.max_rate_bytes_per_second = 10000;
+  HeldWriteFixture fixture{config};
+  auto const limit = udp_send_experiment::ActiveLimit();
+  for (std::size_t i = 0; i < limit + 1; ++i)
+    fixture.stream.Write(DataBuffer(100, 1));
+  fixture.Advance(Duration{0});
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == 1);
+  auto const gap = std::chrono::microseconds{
+      static_cast<std::int64_t>(fixture.lower.wire_sizes[0] * 100)};
+  fixture.Advance(Duration{gap} - Duration{1});
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == 1);
+  fixture.Advance(Duration{1});
+  TEST_ASSERT_TRUE(fixture.lower.writes.size() == (limit == 1 ? 1u : 2u));
+  fixture.stream.Unlink();
+  for (auto const& write : fixture.lower.writes)
+    TEST_ASSERT_TRUE(write->stop_count == 1);
+}
+
 }  // namespace ae::test_adaptive_stream
 
 int test_adaptive_stream() {
   using namespace ae::test_adaptive_stream;  // NOLINT: Unity suite entry.
   UNITY_BEGIN();
+  RUN_TEST(test_BoundedLocalWritesReleaseCreditOnEachTerminal);
+  RUN_TEST(test_SlotWindowPreservesPacingAndUnlink);
   RUN_TEST(
       test_ProductionUdpTransportWithEmulatedSocketDeliversAndAcknowledges);
   RUN_TEST(test_P2pAdaptiveRequiresAnActualLinkedUdpEndpoint);

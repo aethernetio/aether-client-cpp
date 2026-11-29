@@ -71,6 +71,13 @@ class PacketQueueManager {
     DrainFinishedLocked();
     RetryDeferredTerminalsLocked(lock);
 
+    if constexpr (requires { T::kConcurrentSends; }) {
+      if constexpr (T::kConcurrentSends) {
+        // Submitted datagrams can complete out of order. Revisit them while
+        // retaining their action storage until terminal notifications finish.
+        index_ = 0;
+      }
+    }
     while (index_ < queue_.size()) {
       if (queue_[index_].is_done()) {
         ++index_;
@@ -88,6 +95,14 @@ class PacketQueueManager {
         continue;
       }
       if (index_ == work_index && !send_completed) {
+        if constexpr (requires { T::kConcurrentSends; }) {
+          if constexpr (T::kConcurrentSends) {
+            if (queue_[index_].is_in_progress()) {
+              ++index_;
+              continue;
+            }
+          }
+        }
         if (queue_[index_].re_enqueue()) {
           Enqueue();
         }

@@ -25,8 +25,10 @@
 
 #    define SYSTEM_SOCKET_UDP_TRANSPORT_ENABLED 1
 
+#    include <functional>
 #    include <mutex>
 #    include <optional>
+#    include <type_traits>
 
 #    include "aether/ae_context.h"
 #    include "aether/events/events.h"
@@ -41,9 +43,24 @@
 
 namespace ae {
 namespace upd_internal {
+template <typename Socket, typename = void>
+struct ConcurrentSendTraits {
+  using Handle = std::nullptr_t;
+  static constexpr bool kEnabled = false;
+};
+
+template <typename Socket>
+struct ConcurrentSendTraits<
+    Socket, std::void_t<typename Socket::ConcurrentSendHandle>> {
+  using Handle = typename Socket::ConcurrentSendHandle;
+  static constexpr bool kEnabled = true;
+};
+
 template <typename Socket>
 class SendAction final : public PacketSendAction {
  public:
+  static constexpr bool kConcurrentSends =
+      ConcurrentSendTraits<Socket>::kEnabled;
   SendAction(AeContext const& ae_context, Socket& socket,
              DataBuffer&& data_buffer)
       : PacketSendAction{ae_context},
@@ -55,7 +72,14 @@ class SendAction final : public PacketSendAction {
 
   void Send() override {
     reenqueue_ = false;
-    auto res = socket_->Send(Span{data_.data(), data_.size()});
+    auto res = std::invoke([&]() {
+      if constexpr (kConcurrentSends) {
+        return socket_->SendConcurrent(Span{data_.data(), data_.size()},
+                                       concurrent_send_);
+      } else {
+        return socket_->Send(Span{data_.data(), data_.size()});
+      }
+    });
     if (!res) {
       AETHER_TELED_ERROR("Data has not been written");
       SetStatus(WriteAction::Status::kFail);
@@ -63,7 +87,9 @@ class SendAction final : public PacketSendAction {
     }
     AETHER_TELED_DEBUG("Data has been written size {}", *res);
     if (*res == 0) {
-      reenqueue_ = true;
+      // Concurrent operations wake the queue from their IOCP completion. A
+      // full socket slot pool is also released by that same notification.
+      reenqueue_ = !kConcurrentSends;
       // Not sent yet
       return;
     }
@@ -83,6 +109,13 @@ class SendAction final : public PacketSendAction {
 
   bool is_done() const override { return is_done_; }
   bool re_enqueue() const override { return reenqueue_; }
+  bool is_in_progress() const {
+    if constexpr (kConcurrentSends) {
+      return concurrent_send_ != nullptr && !is_done_;
+    } else {
+      return false;
+    }
+  }
 
  protected:
   void SetStatus(WriteAction::Status status) noexcept override {
@@ -97,6 +130,7 @@ class SendAction final : public PacketSendAction {
   DataBuffer data_;
   bool reenqueue_ = false;
   bool is_done_ = false;
+  typename ConcurrentSendTraits<Socket>::Handle concurrent_send_{};
   TaskSubscription set_status_;
 };
 
