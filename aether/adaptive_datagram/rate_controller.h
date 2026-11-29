@@ -63,8 +63,6 @@ struct RateControllerMetrics {
 // configuration asserts in Debug and leaves the rate at zero in release builds.
 class RateController {
  public:
-  enum class SendDemand { kIdle, kInFlight, kBacklogged };
-
   RateController(Config const& config, TimePoint now);
 
   // Only a final end-to-end outcome of an actually transmitted datagram may
@@ -93,9 +91,9 @@ class RateController {
   // A busy application queue is demand, not evidence of network congestion.
   // Set lower_blocked only for an actual stalled lower-transport write. Local
   // queue age by itself neither lowers the wire rate nor prohibits probing.
+  // A sender is active while there is queued data or outstanding feedback.
   void Update(TimePoint now, Duration local_queue_age,
-              bool lower_blocked = false,
-              SendDemand demand = SendDemand::kBacklogged);
+              bool lower_blocked = false, bool sender_active = true);
   void ResetPath(TimePoint now);
 
   // window_* and history_limited are snapshots refreshed by Update(). Lifetime

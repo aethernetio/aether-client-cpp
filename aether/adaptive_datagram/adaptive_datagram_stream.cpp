@@ -189,8 +189,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     path_started_at_ = clock();
     controller.ResetPath(path_started_at_);
     if (flights.empty() && Queued() == 0) {
-      controller.Update(path_started_at_, Duration{0}, false,
-                        adaptive_datagram::RateController::SendDemand::kIdle);
+      controller.Update(path_started_at_, Duration{0}, false, false);
     }
     latest_path_latency = Duration{0};
     last_live_sample = 0;
@@ -488,6 +487,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         return;
       }
     }
+    auto const had_flights = !flights.empty();
     while (!flights.empty() && flights.front().mature_at <= now) {
       auto const f = flights.front();
       flights.pop_front();
@@ -505,15 +505,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         it == pending.end() ? Duration{0}
                             : adaptive_datagram_stream_internal::Elapsed(
                                   now, (*it)->deadline - config.latency_target);
-    using SendDemand = adaptive_datagram::RateController::SendDemand;
-    auto demand = SendDemand::kBacklogged;
-    if (it == pending.end()) {
-      demand = flights.empty() ? SendDemand::kIdle : SendDemand::kInFlight;
-      if (demand == SendDemand::kIdle) {
-        measurement_saw_idle_ = true;
-      }
+    auto const sender_active = it != pending.end() || had_flights;
+    if (!sender_active) {
+      measurement_saw_idle_ = true;
     }
-    controller.Update(now, queue_age, false, demand);
+    controller.Update(now, queue_age, false, sender_active);
 
     if (active == nullptr && lower->stream_info().is_writable &&
         now >= next_send) {
