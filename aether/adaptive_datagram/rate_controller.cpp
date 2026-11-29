@@ -183,9 +183,14 @@ void RateController::ObserveLatency(Duration latency,
                                  std::uint64_t{metrics_.base_latency.count()} +
                                      config_.latency_target.count() / 10 &&
                              metrics_.smoothed_latency > previous;
+  auto const over_target = latency > config_.latency_target &&
+                           delay_samples_.size() < config_.min_samples;
+  auto const excess_delay = latency > config_.latency_target &&
+                            latency > metrics_.base_latency +
+                                          config_.latency_target / 10;
   pending_latency_violation_ =
       pending_latency_violation_ ||
-      ((latency > config_.latency_target || growing_queue) &&
+      ((over_target || excess_delay || growing_queue) &&
        (!sent_at || (*sent_at >= path_started_at_ &&
                      (!last_decrease_at_ || *sent_at > *last_decrease_at_))));
   RefreshConstraints(last_queue_age_);
@@ -290,7 +295,8 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     DecreaseRate(5);  // Reduce by 20%, no more than once per control interval.
     // Only actual congestion can make the observed delivery rate a cap. Using
     // it unconditionally would shrink an application-limited stream forever.
-    if (delivery_rate_from_backlog_ && delivery_rate_at_ &&
+    if ((queue_grew || (new_losses && loss_over_target && fresh_loss)) &&
+        delivery_rate_from_backlog_ && delivery_rate_at_ &&
         !rate_controller_internal::Elapsed(now, *delivery_rate_at_,
                                            config_.feedback_timeout)) {
       auto const drain_rate =
@@ -313,11 +319,17 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   auto const healthy_loss =
       window_lost_packets_ * 1000ULL <=
       safe_loss_limit * static_cast<std::uint64_t>(metrics_.window_samples);
-  auto const healthy_delay =
+  auto const stable_above_target =
+      delay_samples_.size() >= config_.min_samples &&
+      metrics_.base_latency > config_.latency_target &&
+      metrics_.smoothed_latency <=
+          metrics_.base_latency + config_.latency_target / 10 &&
+      latest_latency_ <= metrics_.base_latency + config_.latency_target / 10;
+  auto const healthy_delay = stable_above_target || (
       metrics_.window_max_latency.count() <=
           static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5 &&
       latest_latency_.count() <=
-          static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5;
+          static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5);
 
   if (!sender_active || !healthy_loss || !healthy_delay || !new_outcomes ||
       lower_blocked || metrics_.history_limited ||
