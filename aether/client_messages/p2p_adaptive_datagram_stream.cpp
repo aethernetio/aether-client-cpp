@@ -47,7 +47,21 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
             output.Emit(data);
           }
         })} {
+    UpdatePath();
+    route_update = p2p.stream_update_event().Subscribe([this] { UpdatePath(); });
     adaptive.LinkOut(*this);
+  }
+
+  void UpdatePath() {
+    auto const path = p2p.InspectSendPathTransport();
+    if (!IsSupportedSendPath(path)) {
+      direct_path.reset();
+      return;
+    }
+    if (direct_path && *direct_path != path.direct_udp_endpoint) {
+      adaptive.OnPathChanged();
+    }
+    direct_path = path.direct_udp_endpoint;
   }
 
   WriteAction& Write(DataBuffer&& data) override {
@@ -90,6 +104,8 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
   std::optional<FailedWriteAction> failed;
   AdaptiveDatagramStream adaptive;
   Subscription receive;
+  std::optional<bool> direct_path;
+  Subscription route_update;
 };
 
 P2pAdaptiveDatagramStream::P2pAdaptiveDatagramStream(

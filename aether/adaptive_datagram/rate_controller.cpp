@@ -179,7 +179,11 @@ void RateController::ObserveLatency(Duration latency,
   auto middle = delays.begin() + static_cast<std::ptrdiff_t>(delays.size() / 2);
   std::nth_element(delays.begin(), middle, delays.end());
   metrics_.base_latency = *middle;
-  auto const growing_queue = metrics_.smoothed_latency.count() >
+  // Small bursts well inside the latency budget should not cause repeated
+  // multiplicative backoffs. Keep proactive queue control near the target.
+  auto const near_target = metrics_.smoothed_latency.count() >=
+                           std::uint64_t{config_.latency_target.count()} * 4 / 5;
+  auto const growing_queue = near_target && metrics_.smoothed_latency.count() >
                                  std::uint64_t{metrics_.base_latency.count()} +
                                      config_.latency_target.count() / 10 &&
                              metrics_.smoothed_latency > previous;

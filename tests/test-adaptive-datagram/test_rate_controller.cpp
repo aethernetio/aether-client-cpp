@@ -245,6 +245,22 @@ void test_QueueGrowthIsRateLimitedByControlInterval() {
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
 }
 
+void test_QueueGrowthWellBelowTargetDoesNotCutRate() {
+  Config config;
+  config.latency_target = 250ms;
+  RateController controller{config, At(0)};
+  for (int i = 0; i < 24; ++i) {
+    controller.ObserveLatency(10ms);
+  }
+  for (int i = 0; i < 8; ++i) {
+    controller.ObserveLatency(150ms);
+  }
+  controller.FeedbackReceived(At(100), 80ms);
+  controller.Update(At(100), Duration::zero());
+  TEST_ASSERT_EQUAL(config.initial_rate_bytes_per_second,
+                    controller.rate_bytes_per_second());
+}
+
 void test_ApplicationBacklogDoesNotLowerRateOrPreventProbing() {
   Config config;
   RateController controller{config, At(0)};
@@ -473,6 +489,8 @@ int test_rate_controller() {
       ae::test_rate_controller::test_LatencyTargetProtectsBeforeFinalOutcome);
   RUN_TEST(
       ae::test_rate_controller::test_QueueGrowthIsRateLimitedByControlInterval);
+  RUN_TEST(
+      ae::test_rate_controller::test_QueueGrowthWellBelowTargetDoesNotCutRate);
   RUN_TEST(ae::test_rate_controller::
                test_ApplicationBacklogDoesNotLowerRateOrPreventProbing);
   RUN_TEST(ae::test_rate_controller::

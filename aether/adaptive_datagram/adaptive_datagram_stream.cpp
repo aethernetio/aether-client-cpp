@@ -144,6 +144,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     Duration latency{0};
     Duration path_latency{0};
     std::size_t wire_bytes{0};
+    bool holds_credit{true};
   };
 
   Impl(AeContext const& context, adaptive_datagram::Config config, Clock clock)
@@ -208,6 +209,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       return;
     }
     lower = &stream;
+    lower_link_state = stream.stream_info().link_state;
     data_sub = lower->out_data_event().Subscribe([this](
                                                      DataBuffer const& data) {
       auto const keep_alive = shared_from_this();
@@ -244,7 +246,13 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     });
     update_sub = lower->stream_update_event().Subscribe([this] {
       auto const keep_alive = shared_from_this();
-      ResetPath();
+      auto const state = lower->stream_info().link_state;
+      if (state != lower_link_state) {
+        lower_link_state = state;
+        if (state == LinkState::kLinked) {
+          ResetPath();
+        }
+      }
       updated.Emit();
       Wake(clock());
     });
@@ -270,6 +278,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
     lower = nullptr;
     flights.clear();
+    flight_credit = 0;
     // Keep the deduplication/session history across carrier relinks. Changing
     // the peer session requires a new stream instance with a new local ID.
     for (auto* action : previous) {
@@ -394,6 +403,13 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     return slot == end ? nullptr : &*slot;
   }
 
+  void ReleaseCredit(Flight& flight) {
+    if (flight.holds_credit) {
+      flight.holds_credit = false;
+      --flight_credit;
+    }
+  }
+
   void Submit(DataBuffer wire, PendingWrite* write, TimePoint now) {
     auto const epoch = link_epoch;
     auto const bytes = wire.size();
@@ -405,6 +421,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
             std::find_if(flights.begin(), flights.end(),
                          [seq](auto const& f) { return f.sequence == seq; });
         if (it != flights.end()) {
+          ReleaseCredit(*it);
           auto const f = *it;
           flights.erase(it);
           Outcome(f.message_sequence, f.size, Status::kLocalFailure,
@@ -422,9 +439,12 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     if (write != nullptr && !flights.empty()) {
       flights.back().wire_bytes = bytes;
     }
-    auto const spacing = (bytes * std::uint64_t{1000000} + rate - 1) / rate;
-    next_send = now + std::chrono::microseconds{static_cast<std::int64_t>(
-                          std::max<std::uint64_t>(1, spacing))};
+    auto const spacing = std::chrono::microseconds{static_cast<std::int64_t>(
+        std::max<std::uint64_t>(1, (bytes * 1000000ULL + rate - 1) / rate))};
+    // Keep the wire schedule across late scheduler ticks. Limit catch-up to
+    // one millisecond and at most four datagrams at the current rate.
+    auto const credit = std::min(std::chrono::microseconds{1000}, spacing * 3);
+    next_send = std::max(next_send, now - credit) + spacing;
     auto* slot = FreeSlot();
     assert(slot != nullptr);
     slot->busy = true;
@@ -464,6 +484,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
               if (it != flights.end()) {
                 auto const size = it->size;
                 auto const message_sequence = it->message_sequence;
+                ReleaseCredit(*it);
                 flights.erase(it);
                 auto const now = clock();
                 auto const status = pending_write->cancelled
@@ -523,6 +544,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
     auto const had_flights = !flights.empty();
     while (!flights.empty() && flights.front().mature_at <= now) {
+      ReleaseCredit(flights.front());
       auto const f = flights.front();
       flights.pop_front();
       Outcome(f.message_sequence, f.size,
@@ -545,13 +567,17 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
     controller.Update(now, queue_age, false, sender_active);
 
+    bool submitted = false;
     if (FreeSlot() != nullptr && lower->stream_info().is_writable &&
         now >= next_send) {
       if (peer_session != 0 && now >= next_feedback &&
           now <= last_receive + config.feedback_timeout) {
+        submitted = true;
         SendFeedback(now);
       } else if (it != pending.end() &&
-                 flights.size() < config.max_in_flight_packets &&
+                 flight_credit < config.max_in_flight_packets &&
+                 flights.size() < std::max(config.max_in_flight_packets,
+                                           config.max_history_packets) &&
                  packet_sequence != std::numeric_limits<std::uint64_t>::max() &&
                  (!controller.metrics().feedback_stale || now >= next_probe)) {
         auto& w = **it;
@@ -562,17 +588,27 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         flights.push_back(Flight{w.packet.sequence, message_sequence,
                                  w.packet.payload.size(),
                                  w.deadline + config.feedback_timeout, now});
+        ++flight_credit;
         next_probe = now + config.feedback_timeout;
+        submitted = true;
         Submit(Pack(w.packet), &w, now);
         if (epoch != link_epoch) {
           return;
         }
         w.packet.payload.clear();
+      } else {
+        // A blocked window or an idle source does not accumulate wire credit.
+        next_send = now;
       }
+    }
+    if (epoch != link_epoch) {
+      return;
     }
     // Small bounded scheduling quantum also expires data during blocked writes.
     auto next = now + std::chrono::milliseconds{1};
-    if (next_send > now) {
+    if (submitted && next_send <= now) {
+      next = now;
+    } else if (next_send > now) {
       next = std::min(next, next_send);
     }
     Wake(next);
@@ -750,6 +786,10 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     // report into the stream or unlink it. Moving nodes returns credit without
     // copying records or allocating a second outcome history.
     std::list<Flight> confirmed;
+    auto const reorder_wait = std::max(
+        {std::chrono::microseconds{20000},
+         std::chrono::microseconds{config.feedback_interval} * 3,
+         std::chrono::microseconds{rtt} * 2});
     for (auto it = flights.begin(); it != flights.end();) {
       auto current = it++;
       auto& f = *current;
@@ -760,6 +800,17 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       auto const state =
           covered ? states[static_cast<std::size_t>(end - f.sequence)] : 0;
       if (state == 0) {
+        // A recent report that has already reached later packets lets a hole
+        // stop occupying send credit. Keep its record for a reordered ACK or
+        // for the normal deadline; this is not a final loss classification.
+        if (new_report && f.sequence < feedback.largest_sequence) {
+          auto const behind = feedback.largest_sequence - f.sequence;
+          if (behind >= config.max_in_flight_packets ||
+              (rtt != Duration::zero() && covered &&
+               now - f.sent_at >= reorder_wait)) {
+            ReleaseCredit(f);
+          }
+        }
         if (missing_reported &&
             local_report >=
                 static_cast<std::int64_t>(
@@ -795,6 +846,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         latest_path_latency = f.path_latency;
         controller.ObserveLatency(f.path_latency, f.sent_at);
       }
+      ReleaseCredit(f);
       confirmed.splice(confirmed.end(), flights, current);
     }
     if (!delivery_measurement_at_) {
@@ -847,6 +899,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   OutDataEvent output;
   DeliveryEvent delivered;
   ByteIStream* lower{};
+  LinkState lower_link_state{LinkState::kUnlinked};
   bool valid{};
   std::uint64_t link_epoch{};
   TaskSubscription task;
@@ -855,6 +908,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   std::optional<adaptive_datagram_stream_internal::RejectedWrite> failed;
   std::list<std::unique_ptr<PendingWrite>> pending;
   std::list<Flight> flights;
+  std::size_t flight_credit{};
   std::array<ActiveWrite, 8> writes{};
   std::size_t const write_limit{udp_send_experiment::ActiveLimit()};
   std::uint64_t sequence{};
@@ -921,6 +975,7 @@ void AdaptiveDatagramStream::Restream() {
     impl->lower->Restream();
   }
 }
+void AdaptiveDatagramStream::OnPathChanged() { impl_->ResetPath(); }
 adaptive_datagram::StreamStatistics AdaptiveDatagramStream::statistics() const {
   auto stats = impl_->stats;
   stats.queued = impl_->Queued();

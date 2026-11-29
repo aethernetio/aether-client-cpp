@@ -88,6 +88,8 @@ class AdaptiveDatagramStream final : public ByteIStream {
   StreamUpdateEvent const& stream_update_event() override;
   OutDataEvent const& out_data_event() override;
   void Restream() override;
+  // Notify the controller of a carrier route switch that preserves LinkState.
+  void OnPathChanged();
   DeliveryEvent const& delivery_event();
   adaptive_datagram::StreamStatistics statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;
