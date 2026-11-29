@@ -148,6 +148,48 @@ void test_ConfirmedCongestionCanUseFreshDeliveryRateToDrain() {
   TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
 }
 
+void test_IdleDeliverySampleCannotCapTheResponseToLossOrDelay() {
+  Config config;
+  RateController controller{config, At(0)};
+  controller.ObserveDeliveryRate(At(100), 1000, false);
+  LossCohort(controller, 100, 50);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
+
+  controller.FeedbackReceived(At(200), Duration{40ms});
+  controller.ObserveLatency(Duration{150ms}, At(150));
+  controller.Update(At(200), Duration::zero(), false,
+                    RateController::SendDemand::kInFlight);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
+  TEST_ASSERT_TRUE(controller.metrics().delivery_rate == 1000);
+}
+
+void test_MissingFeedbackAfterIdleUsesTheNewBurstTimeout() {
+  Config config;
+  RateController controller{config, At(0)};
+  using SendDemand = RateController::SendDemand;
+  for (std::uint32_t now = 100; now <= 200; now += 100) {
+    for (std::size_t i = 0; i < config.min_samples; ++i) {
+      controller.RecordOutcome(At(now), 800, true, Duration{20ms});
+    }
+    controller.FeedbackReceived(At(now), Duration{40ms});
+    controller.Update(At(now), Duration::zero(), false,
+                      SendDemand::kBacklogged);
+  }
+  auto const learned = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(learned > config.initial_rate_bytes_per_second);
+  controller.Update(At(300), Duration::zero(), false, SendDemand::kIdle);
+  controller.Update(At(2000), Duration::zero(), false, SendDemand::kBacklogged);
+  TEST_ASSERT_FALSE(controller.metrics().feedback_stale);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == learned);
+
+  // The application queue has drained, but this burst still needs an ACK.
+  controller.Update(At(2600), Duration::zero(), false, SendDemand::kInFlight);
+  TEST_ASSERT_TRUE(controller.metrics().feedback_stale);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == learned / 2);
+  controller.Update(At(3200), Duration::zero(), false, SendDemand::kInFlight);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == learned / 2);
+}
+
 void test_StaleOrPreviousPathDeliveryEstimateCannotCapNewRate() {
   Config config;
   RateController controller{config, At(0)};
@@ -198,6 +240,10 @@ int test_recovery_controller() {
                test_DemandLimitedDeliveryEstimateDoesNotCapAHealthyPath);
   RUN_TEST(ae::test_recovery_controller::
                test_ConfirmedCongestionCanUseFreshDeliveryRateToDrain);
+  RUN_TEST(ae::test_recovery_controller::
+               test_IdleDeliverySampleCannotCapTheResponseToLossOrDelay);
+  RUN_TEST(ae::test_recovery_controller::
+               test_MissingFeedbackAfterIdleUsesTheNewBurstTimeout);
   RUN_TEST(ae::test_recovery_controller::
                test_StaleOrPreviousPathDeliveryEstimateCannotCapNewRate);
   RUN_TEST(ae::test_recovery_controller::
