@@ -921,7 +921,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       if (!sockets[index]) {
         continue;
       }
-      for (unsigned i = 0; i < 64; ++i) {
+      for (unsigned i = 0; i < 256; ++i) {
         auto data = sockets[index]->Receive();
         if (!data) {
           break;

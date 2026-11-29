@@ -22,7 +22,6 @@
 #  include <ws2ipdef.h>
 #  include <ws2tcpip.h>
 #  include <algorithm>
-#  include <cstdio>
 #  include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 #  if AE_BENCH_TCP_PROXY
 #    include <cstdlib>
@@ -142,7 +141,6 @@ std::optional<std::size_t> WinUdpSocket::SendConcurrent(
   slot.state = std::make_shared<ConcurrentSendState>();
   handle = slot.state;
   ++concurrent_active_;
-  slot.was_pending = false;
   auto buffer = WSABUF{static_cast<ULONG>(slot.data.size()),
                        reinterpret_cast<char*>(slot.data.data())};
   auto const result =
@@ -151,24 +149,10 @@ std::optional<std::size_t> WinUdpSocket::SendConcurrent(
 
   if (result == SOCKET_ERROR && error != WSA_IO_PENDING) {
     --concurrent_active_;
-    ++failed_;
     slot.state->status.store(2, std::memory_order_release);
     slot.state.reset();
     slot.data.clear();
     return std::nullopt;
-  }
-  ++posted_;
-  peak_active_ = std::max(peak_active_, concurrent_active_);
-  if (slot.data.size() >= 900) {
-    ++large_posted_;
-    peak_large_ = std::max(peak_large_, ++large_active_);
-  }
-  if (error == WSA_IO_PENDING) {
-    slot.was_pending = true;
-    peak_pending_ = std::max(peak_pending_, ++pending_active_);
-    if (slot.data.size() >= 900) {
-      peak_large_pending_ = std::max(peak_large_pending_, ++large_pending_);
-    }
   }
   // Even synchronous success has an IOCP completion. Reuse the OVERLAPPED only
   // after that notification, and report success only after it is consumed.
@@ -200,15 +184,6 @@ void WinUdpSocket::PollEvent(LPOVERLAPPED overlapped) {
     slot.state->transferred = transferred;
     slot.state->status.store(success ? 1u : 2u, std::memory_order_release);
     --concurrent_active_;
-    if (slot.was_pending) --pending_active_;
-    if (slot.data.size() >= 900) {
-      --large_active_;
-      if (slot.was_pending) --large_pending_;
-    }
-    if (success)
-      ++completed_;
-    else
-      ++failed_;
     slot.state.reset();
     slot.data.clear();
   }
@@ -236,11 +211,6 @@ void WinUdpSocket::Disconnect() {
     slot.state->transferred = transferred;
     slot.state->status.store(success ? 1u : 2u, std::memory_order_release);
     --concurrent_active_;
-    if (slot.was_pending) --pending_active_;
-    if (success)
-      ++completed_;
-    else
-      ++failed_;
     slot.state.reset();
     slot.data.clear();
   }
@@ -255,37 +225,6 @@ void WinUdpSocket::Disconnect() {
     is_recv_pending_ = false;
   }
 
-  char directory[768]{};
-  auto const length = GetEnvironmentVariableA("AEROFILES_ADAPTIVE_TRACE_DIR",
-                                              directory, sizeof(directory));
-  if (length && length < sizeof(directory) && (posted_ || failed_)) {
-    char path[1024]{};
-    static std::atomic<unsigned> serial{};
-    std::snprintf(path, sizeof(path), "%s/udp-send-%lu-%u.csv", directory,
-                  GetCurrentProcessId(), ++serial);
-    std::FILE* file{};
-    if (fopen_s(&file, path, "w") == 0 && file) {
-      sockaddr_in peer{};
-      int peer_size = sizeof(peer);
-      char address[INET_ADDRSTRLEN]{};
-      if (getpeername(socket_, reinterpret_cast<sockaddr*>(&peer),
-                      &peer_size) == 0) {
-        InetNtopA(AF_INET, &peer.sin_addr, address, sizeof(address));
-      }
-      std::fprintf(file,
-                   "peer,port,limit,posted,completed,failed,peak_active,peak_"
-                   "iopending,posted_ge900,peak_active_ge900,peak_iopending_"
-                   "ge900\n%s,%u,%zu,%llu,%llu,%llu,%zu,%zu,%llu,%zu,%zu\n",
-                   address, static_cast<unsigned>(ntohs(peer.sin_port)),
-                   concurrent_limit_, static_cast<unsigned long long>(posted_),
-                   static_cast<unsigned long long>(completed_),
-                   static_cast<unsigned long long>(failed_), peak_active_,
-                   peak_pending_,
-                   static_cast<unsigned long long>(large_posted_), peak_large_,
-                   peak_large_pending_);
-      std::fclose(file);
-    }
-  }
   closesocket(socket_);
   socket_ = INVALID_SOCKET;
 }

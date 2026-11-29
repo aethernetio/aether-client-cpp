@@ -10,11 +10,13 @@ inline std::size_t ActiveLimit() noexcept {
   char limit[4]{};
   std::size_t size{};
   if (getenv_s(&size, limit, sizeof(limit), "AE_BENCH_UDP_ACTIVE_SENDS") == 0 &&
-      size == 2 && limit[0] == '8') {
-    return 8;
+      size == 2 && limit[0] == '1') {
+    return 1;
   }
-#endif
+  return 8;
+#else
   return 1;
+#endif
 }
 }  // namespace ae::udp_send_experiment
 #endif
