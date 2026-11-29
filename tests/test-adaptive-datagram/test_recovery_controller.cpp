@@ -162,6 +162,36 @@ void test_IdleDeliverySampleCannotCapTheResponseToLossOrDelay() {
   TEST_ASSERT_TRUE(controller.metrics().delivery_rate == 1000);
 }
 
+void test_StablePathAboveDelayTargetCanRecover() {
+  Config config;
+  RateController controller{config, At(0)};
+  controller.FeedbackReceived(At(100), Duration{40ms});
+  auto const steady_delay = config.latency_target + Duration{50ms};
+  controller.ObserveLatency(steady_delay, At(50));
+  controller.Update(At(100), Duration::zero(), false, true);
+  auto const reduced = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(reduced < config.initial_rate_bytes_per_second);
+
+  auto lowest_rate = reduced;
+  for (std::uint32_t now = 200; now <= 900; now += 100) {
+    for (std::size_t i = 0; i < config.min_samples; ++i) {
+      controller.ObserveLatency(steady_delay, At(now - 20));
+      controller.RecordOutcome(At(now), 800, true, steady_delay);
+    }
+    controller.FeedbackReceived(At(now), Duration{40ms});
+    controller.Update(At(now), Duration::zero(), false, true);
+    lowest_rate = std::min(lowest_rate, controller.rate_bytes_per_second());
+  }
+  auto const recovered = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(recovered > lowest_rate);
+  TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
+
+  controller.ObserveLatency(steady_delay + config.latency_target, At(950));
+  controller.FeedbackReceived(At(1000), Duration{40ms});
+  controller.Update(At(1000), Duration::zero(), false, true);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() < recovered);
+}
+
 void test_MissingFeedbackAfterIdleUsesTheNewBurstTimeout() {
   Config config;
   RateController controller{config, At(0)};
@@ -240,6 +270,8 @@ int test_recovery_controller() {
                test_ConfirmedCongestionCanUseFreshDeliveryRateToDrain);
   RUN_TEST(ae::test_recovery_controller::
                test_IdleDeliverySampleCannotCapTheResponseToLossOrDelay);
+  RUN_TEST(ae::test_recovery_controller::
+               test_StablePathAboveDelayTargetCanRecover);
   RUN_TEST(ae::test_recovery_controller::
                test_MissingFeedbackAfterIdleUsesTheNewBurstTimeout);
   RUN_TEST(ae::test_recovery_controller::
