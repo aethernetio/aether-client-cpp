@@ -25,7 +25,11 @@
 #  include <algorithm>
 #  include <cstring>
 #  include <stdexcept>
+#  ifdef __ANDROID__
+#    include <android/log.h>
+#  endif
 #  include "aether/peer/peer_udp.h"
+#  include "aether/transport/system_sockets/udp/udp_receive_buffer.h"
 namespace ae {
 namespace peer_udp_internal {
 #  ifdef _WIN32
@@ -157,24 +161,14 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
     bool const enabled = false;
 #  endif
     if (!enabled) {
-      throw std::runtime_error("Cannot disable IPv4 fragmentation for peer UDP");
+      throw std::runtime_error(
+          "Cannot disable IPv4 fragmentation for peer UDP");
     }
   }
-  // Burst arrivals can queue between scheduler polls. Keep the platform
-  // default if the socket cannot raise its receive buffer.
-  int const receive_buffer = 512 * 1024;
-  int current_receive_buffer{};
-#ifdef _WIN32
-  int receive_buffer_length = sizeof current_receive_buffer;
-#else
-  socklen_t receive_buffer_length = sizeof current_receive_buffer;
-#endif
-  if (getsockopt(impl_->socket, SOL_SOCKET, SO_RCVBUF,
-                 reinterpret_cast<char*>(&current_receive_buffer),
-                 &receive_buffer_length) != 0 ||
-      current_receive_buffer < receive_buffer) {
-    static_cast<void>(set(SOL_SOCKET, SO_RCVBUF, receive_buffer));
-  }
+  int const receive_buffer =
+      discovery ? 512 * 1024 : AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES;
+  [[maybe_unused]] auto const effective =
+      udp_socket_internal::ConfigureReceiveBuffer(impl_->socket, receive_buffer);
   int const send_buffer = std::max<int>(AE_SOCKET_SEND_BUFFER_BYTES, 512 * 1024);
   if (!set(SOL_SOCKET, SO_SNDBUF, send_buffer) &&
       !set(SOL_SOCKET, SO_SNDBUF, AE_SOCKET_SEND_BUFFER_BYTES)) {
@@ -191,6 +185,16 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
            sizeof address) != 0) {
     throw std::runtime_error("Cannot bind peer UDP socket");
   }
+#  ifdef __ANDROID__
+  if (!discovery) {
+    char ip[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &address.sin_addr, ip, sizeof ip);
+    __android_log_print(
+        ANDROID_LOG_INFO, "AetherPeerUdp",
+        "bind=%s:%u receive_buffer_target=%d receive_buffer_effective=%d", ip,
+        static_cast<unsigned>(this->port()), receive_buffer, effective);
+  }
+#  endif
 #  ifdef _WIN32
   u_long nonblocking = 1;
   if (ioctlsocket(impl_->socket, FIONBIO, &nonblocking) != 0) {

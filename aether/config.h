@@ -363,6 +363,14 @@
 #ifndef AE_SOCKET_SEND_BUFFER_BYTES
 #  define AE_SOCKET_SEND_BUFFER_BYTES 4096
 #endif
+// Kernel receive queue for native unicast UDP sockets, in bytes.
+#ifndef AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES
+#  define AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES (8 * 1024 * 1024)
+#endif
+#if AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES <= 0 || \
+    AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES > 2147483647
+#  error "UDP receive buffer size must be a positive socket option integer"
+#endif
 #ifndef AE_CLIENT_SEND_QUEUE_BYTES
 #  define AE_CLIENT_SEND_QUEUE_BYTES 262144
 #endif

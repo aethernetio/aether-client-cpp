@@ -4,6 +4,48 @@
 #include "aether/config.h"
 #include "aether/transport/system_sockets/sockets/unix_udp_socket.h"
 
+#if AE_SUPPORT_UDP && (defined(_WIN32) || UNIX_SOCKET_ENABLED)
+#  include "aether-miscpp/misc/defer.h"
+#  include "aether/transport/system_sockets/udp/udp_receive_buffer.h"
+#  ifndef _WIN32
+#    include <unistd.h>
+#  endif
+
+namespace ae::test_udp_datagram {
+void test_ReceiveQueueReportsKernelLimitAndPreservesLargerBuffer() {
+#  ifdef _WIN32
+  WSADATA wsa{};
+  TEST_ASSERT_EQUAL_INT(0, WSAStartup(MAKEWORD(2, 2), &wsa));
+  ae_defer[] { WSACleanup(); };
+#  endif
+  auto const sock = socket(AF_INET, SOCK_DGRAM, 0);
+#  ifdef _WIN32
+  TEST_ASSERT_TRUE(sock != INVALID_SOCKET);
+  ae_defer[&] { closesocket(sock); };
+  int length = sizeof(int);
+#  else
+  TEST_ASSERT_GREATER_OR_EQUAL_INT(0, sock);
+  ae_defer[&] { close(sock); };
+  socklen_t length = sizeof(int);
+#  endif
+  int original{};
+  TEST_ASSERT_EQUAL_INT(
+      0, getsockopt(sock, SOL_SOCKET, SO_RCVBUF,
+                    reinterpret_cast<char*>(&original), &length));
+  auto const effective = udp_socket_internal::ConfigureReceiveBuffer(
+      sock, AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES);
+  int actual{};
+  TEST_ASSERT_EQUAL_INT(0,
+                        getsockopt(sock, SOL_SOCKET, SO_RCVBUF,
+                                   reinterpret_cast<char*>(&actual), &length));
+  TEST_ASSERT_EQUAL_INT(actual, effective);
+  TEST_ASSERT_GREATER_OR_EQUAL_INT(original, effective);
+  TEST_ASSERT_EQUAL_INT(effective,
+                        udp_socket_internal::ConfigureReceiveBuffer(sock, 1));
+}
+}  // namespace ae::test_udp_datagram
+#endif
+
 #if AE_SUPPORT_UDP && UNIX_SOCKET_ENABLED && AE_DISTILLATION
 #  include <array>
 #  include <thread>
@@ -13,7 +55,6 @@
 #  include <sys/socket.h>
 #  include <unistd.h>
 
-#  include "aether-miscpp/misc/defer.h"
 #  include "aether-objects/domain_storage/ram_domain_storage.h"
 #  include "aether/aether_app.h"
 #  include "aether/transport/system_sockets/udp/udp.h"
@@ -96,6 +137,10 @@ void test_CloudUdpLimitsWireWritesAndDeliversCompleteDatagrams() {
 
 int test_udp_datagram() {
   UNITY_BEGIN();
+#if AE_SUPPORT_UDP && (defined(_WIN32) || UNIX_SOCKET_ENABLED)
+  RUN_TEST(ae::test_udp_datagram::
+               test_ReceiveQueueReportsKernelLimitAndPreservesLargerBuffer);
+#endif
 #if AE_SUPPORT_UDP && UNIX_SOCKET_ENABLED && AE_DISTILLATION
   RUN_TEST(ae::test_udp_datagram::
                test_CloudUdpLimitsWireWritesAndDeliversCompleteDatagrams);
