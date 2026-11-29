@@ -15,8 +15,10 @@
  */
 
 #include "aether/adaptive_datagram/adaptive_datagram_stream.h"
+#include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <list>
@@ -257,18 +259,25 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     task.Reset();
     data_sub.Reset();
     update_sub.Reset();
-    write_sub.Reset();
-    auto* old_active = active;
-    active = nullptr;
-    active_pending = nullptr;
+    std::array<WriteAction*, 8> previous{};
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+      auto& slot = writes[i];
+      slot.subscription.Reset();
+      previous[i] = slot.action;
+      slot.action = nullptr;
+      slot.pending = nullptr;
+      slot.busy = false;
+    }
     lower = nullptr;
     flights.clear();
     // Keep the deduplication/session history across carrier relinks. Changing
     // the peer session requires a new stream instance with a new local ID.
-    if (old_active != nullptr && !old_active->is_finished()) {
-      old_active->Stop();
-      if (epoch != link_epoch) {
-        return;
+    for (auto* action : previous) {
+      if (action != nullptr && !action->is_finished()) {
+        action->Stop();
+        if (epoch != link_epoch) {
+          return;
+        }
       }
     }
     // Cancel pending application writes asynchronously while the stream lives.
@@ -370,6 +379,20 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     delivered.Emit(Result{seq, status, bytes, latency});
   }
 
+  struct ActiveWrite {
+    WriteAction* action{};
+    PendingWrite* pending{};
+    Subscription subscription;
+    bool busy{};
+  };
+
+  ActiveWrite* FreeSlot() {
+    auto end = writes.begin() + write_limit;
+    auto slot = std::find_if(writes.begin(), end,
+                             [](auto const& w) { return !w.busy; });
+    return slot == end ? nullptr : &*slot;
+  }
+
   void Submit(DataBuffer wire, PendingWrite* write, TimePoint now) {
     auto const epoch = link_epoch;
     auto const bytes = wire.size();
@@ -401,20 +424,24 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     auto const spacing = (bytes * std::uint64_t{1000000} + rate - 1) / rate;
     next_send = now + std::chrono::microseconds{static_cast<std::int64_t>(
                           std::max<std::uint64_t>(1, spacing))};
-    active_pending = write;
+    auto* slot = FreeSlot();
+    assert(slot != nullptr);
+    slot->busy = true;
+    slot->pending = write;
     auto& action = lower->Write(std::move(wire));
     if (epoch != link_epoch) {
       return;
     }
-    active = &action;
-    write_sub =
-        action.status_event().Subscribe([this, bytes](WriteAction::Status s) {
+    slot->action = &action;
+    slot->subscription = action.status_event().Subscribe(
+        [this, bytes, slot](WriteAction::Status s) {
           auto const keep_alive = shared_from_this();
           auto const epoch = link_epoch;
-          auto* pending_write = active_pending;
-          active = nullptr;
-          active_pending = nullptr;
-          write_sub.Reset();
+          auto* pending_write = slot->pending;
+          slot->action = nullptr;
+          slot->pending = nullptr;
+          slot->busy = false;
+          slot->subscription.Reset();
           if (s == WriteAction::Status::kSuccess) {
             stats.wire_bytes += bytes;
             if (pending_write != nullptr) {
@@ -480,11 +507,13 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         }
       }
     }
-    if (active_pending != nullptr &&
-        (active_pending->cancelled || now >= active_pending->deadline)) {
-      active->Stop();
-      if (epoch != link_epoch) {
-        return;
+    for (auto& slot : writes) {
+      if (slot.pending != nullptr && slot.action != nullptr &&
+          (slot.pending->cancelled || now >= slot.pending->deadline)) {
+        slot.action->Stop();
+        if (epoch != link_epoch) {
+          return;
+        }
       }
     }
     auto const had_flights = !flights.empty();
@@ -511,7 +540,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
     controller.Update(now, queue_age, false, sender_active);
 
-    if (active == nullptr && lower->stream_info().is_writable &&
+    if (FreeSlot() != nullptr && lower->stream_info().is_writable &&
         now >= next_send) {
       if (peer_session != 0 && now >= next_feedback &&
           now <= last_receive + config.feedback_timeout) {
@@ -818,12 +847,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   TaskSubscription task;
   Subscription data_sub;
   Subscription update_sub;
-  Subscription write_sub;
   std::optional<adaptive_datagram_stream_internal::RejectedWrite> failed;
   std::list<std::unique_ptr<PendingWrite>> pending;
   std::list<Flight> flights;
-  WriteAction* active{};
-  PendingWrite* active_pending{};
+  std::array<ActiveWrite, 8> writes{};
+  std::size_t const write_limit{udp_send_experiment::ActiveLimit()};
   std::uint64_t sequence{};
   std::uint64_t packet_sequence{};
   std::uint64_t peer_session{};

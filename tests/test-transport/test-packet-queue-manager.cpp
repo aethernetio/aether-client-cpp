@@ -6,6 +6,8 @@
 
 #include <array>
 #include <chrono>
+#include <memory>
+#include "aether/transport/system_sockets/udp/udp.h"
 #include <vector>
 
 #include "aether/ae_context.h"
@@ -570,9 +572,116 @@ void test_TcpSendMultipleFillDrainCycles() {
 
 #endif  // AE_SUPPORT_TCP
 
+#if AE_SUPPORT_UDP
+class ConcurrentMockSocket {
+ public:
+  struct State {
+    unsigned status{0};
+    std::size_t bytes{0};
+  };
+  using ConcurrentSendHandle = std::shared_ptr<State>;
+
+  std::optional<std::size_t> SendConcurrent(Span<std::uint8_t> data,
+                                            ConcurrentSendHandle& handle) {
+    if (handle) {
+      if (handle->status == 0) return 0;
+      return handle->status == 1 ? std::optional{handle->bytes} : std::nullopt;
+    }
+    if (active == 2) return 0;
+    handle = std::make_shared<State>();
+    handle->bytes = data.size();
+    operations.push_back(handle);
+    ++active;
+    return 0;
+  }
+
+  void Complete(std::size_t index, bool success = true) {
+    operations[index]->status = success ? 1u : 2u;
+    --active;
+  }
+
+  std::vector<ConcurrentSendHandle> operations;
+  unsigned active{0};
+};
+
+void test_UdpConcurrentOutOfOrderCompletionAndSlotLimit() {
+  TestContext tctx;
+  AeContext ctx{tctx};
+  ConcurrentMockSocket socket;
+  using SendAction = upd_internal::SendAction<ConcurrentMockSocket>;
+  PacketQueueManager<SendAction, 4> queue{ctx};
+  std::vector<int> completions;
+  MultiSubscription subscriptions;
+  for (int i = 0; i < 3; ++i) {
+    auto* action = queue.AddPacket(ctx, socket, DataBuffer(16, 0));
+    TEST_ASSERT_NOT_NULL(action);
+    subscriptions += action->status_event().Subscribe([&, i](auto status) {
+      if (status == WriteAction::Status::kSuccess) completions.push_back(i);
+    });
+  }
+  queue.Send();
+  Pump(tctx);
+  TEST_ASSERT_EQUAL(2, static_cast<int>(socket.operations.size()));
+  TEST_ASSERT_EQUAL(2, socket.active);
+  TEST_ASSERT_TRUE(completions.empty());
+
+  socket.Complete(1);
+  queue.Send();
+  Pump(tctx);
+  TEST_ASSERT_EQUAL(3, static_cast<int>(socket.operations.size()));
+  TEST_ASSERT_EQUAL(2, socket.active);
+  TEST_ASSERT_EQUAL(1, static_cast<int>(completions.size()));
+  TEST_ASSERT_EQUAL(1, completions[0]);
+
+  socket.Complete(0);
+  socket.Complete(2);
+  queue.Send();
+  Pump(tctx);
+  TEST_ASSERT_EQUAL(0, socket.active);
+  TEST_ASSERT_EQUAL(3, static_cast<int>(completions.size()));
+}
+
+void test_UdpConcurrentStopBeforeCompletionIsSingleTerminal() {
+  TestContext tctx;
+  AeContext ctx{tctx};
+  ConcurrentMockSocket socket;
+  using SendAction = upd_internal::SendAction<ConcurrentMockSocket>;
+  PacketQueueManager<SendAction, 4> queue{ctx};
+  auto* first = queue.AddPacket(ctx, socket, DataBuffer(16, 0));
+  auto* second = queue.AddPacket(ctx, socket, DataBuffer(16, 0));
+  TEST_ASSERT_NOT_NULL(first);
+  TEST_ASSERT_NOT_NULL(second);
+  int stopped = 0;
+  int failed = 0;
+  int succeeded = 0;
+  Subscription first_sub = first->status_event().Subscribe([&](auto status) {
+    if (status == WriteAction::Status::kStop) ++stopped;
+    if (status == WriteAction::Status::kSuccess) ++succeeded;
+  });
+  Subscription second_sub = second->status_event().Subscribe([&](auto status) {
+    if (status == WriteAction::Status::kFail) ++failed;
+  });
+  queue.Send();
+  first->Stop();
+  queue.Send();  // Reclaims stopped action while its socket state stays alive.
+  socket.Complete(0);
+  socket.Complete(1, false);
+  queue.Send();
+  Pump(tctx);
+  TEST_ASSERT_EQUAL(1, stopped);
+  TEST_ASSERT_EQUAL(1, failed);
+  TEST_ASSERT_EQUAL(0, succeeded);
+  TEST_ASSERT_EQUAL(0, socket.active);
+}
+#endif
+
 }  // namespace ae::test_packet_queue_manager
 
 int test_packet_queue_manager() {
+#if AE_SUPPORT_UDP
+  RUN_TEST(ae::test_packet_queue_manager::test_UdpConcurrentOutOfOrderCompletionAndSlotLimit);
+  RUN_TEST(ae::test_packet_queue_manager::test_UdpConcurrentStopBeforeCompletionIsSingleTerminal);
+#endif
   RUN_TEST(
       ae::test_packet_queue_manager::test_WriteReadyOnlySchedulesSocketWork);
   RUN_TEST(
