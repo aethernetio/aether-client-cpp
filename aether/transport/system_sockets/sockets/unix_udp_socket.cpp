@@ -30,6 +30,7 @@
 #  include "aether-miscpp/misc/defer.h"
 #  include "aether/transport/system_sockets/sockets/get_sock_addr.h"
 #  include "aether/transport/system_sockets/udp/udp_datagram_limits.h"
+#  include "aether/transport/system_sockets/udp/udp_receive_buffer.h"
 
 #  include "aether/tele.h"
 
@@ -70,6 +71,10 @@ int UnixUdpSocket::MakeSocket() {
   }
 #  endif
 
+  [[maybe_unused]] auto const effective = udp_socket_internal::ConfigureReceiveBuffer(
+      sock, AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES);
+  AETHER_TELED_DEBUG("UDP receive buffer requested {} effective {}",
+                     AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES, effective);
   int send_buffer = AE_SOCKET_SEND_BUFFER_BYTES;
   if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &send_buffer,
                  sizeof(send_buffer)) != 0) {

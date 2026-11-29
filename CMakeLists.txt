@@ -294,6 +294,8 @@ target_compile_definitions(${TARGET_NAME} PUBLIC
 add_subdirectory(aether)
 if(WIN32)
   target_link_libraries(aether PRIVATE iphlpapi ws2_32)
+elseif(ANDROID)
+  target_link_libraries(aether PRIVATE log)
 endif()
 
 if(EMSCRIPTEN)
