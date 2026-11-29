@@ -23,6 +23,8 @@
 #    include <cerrno>
 #  endif
 #  include <algorithm>
+#  include <cstdio>
+#  include <cstdlib>
 #  include <cstring>
 #  include <stdexcept>
 #  ifdef __ANDROID__
@@ -186,15 +188,27 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
     throw std::runtime_error("Cannot bind peer UDP socket");
   }
 #  ifdef __ANDROID__
-  if (!discovery) {
+  constexpr bool trace_buffer = true;
+#  else
+  auto const* trace = std::getenv("AE_UDP_SOCKET_TRACE");
+  bool const trace_buffer = trace && std::strcmp(trace, "1") == 0;
+#  endif
+  if (!discovery && trace_buffer) {
     char ip[INET_ADDRSTRLEN]{};
     inet_ntop(AF_INET, &address.sin_addr, ip, sizeof ip);
+#  ifdef __ANDROID__
     __android_log_print(
         ANDROID_LOG_INFO, "AetherPeerUdp",
         "bind=%s:%u receive_buffer_target=%d receive_buffer_effective=%d", ip,
         static_cast<unsigned>(this->port()), receive_buffer, effective);
-  }
+#  else
+    std::fprintf(stderr,
+                 "AetherPeerUdp bind=%s:%u receive_buffer_target=%d "
+                 "receive_buffer_effective=%d\n",
+                 ip, static_cast<unsigned>(this->port()), receive_buffer,
+                 effective);
 #  endif
+  }
 #  ifdef _WIN32
   u_long nonblocking = 1;
   if (ioctlsocket(impl_->socket, FIONBIO, &nonblocking) != 0) {
