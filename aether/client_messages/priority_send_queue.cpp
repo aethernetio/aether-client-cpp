@@ -10,6 +10,7 @@
 #include "aether/clock.h"
 #include "aether/peer/peer_delivery.h"
 #include "aether/tele.h"
+#include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 namespace ae {
 #if AE_SUPPORT_RAW_BALANCER
 namespace {
@@ -37,6 +38,8 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
     SendPriority priority;
     std::size_t bytes;
     Dispatch dispatch;
+    std::function<bool()> can_overlap_udp;
+    Subscription completion;
     TimePoint retry{};
 #if AE_SUPPORT_RAW_BALANCER
     unsigned flow{};
@@ -57,7 +60,8 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
            bytes <= limit - queued_bytes;
   }
   void Schedule(TimePoint when) {
-    if (stopped || (active && !raw) || ready.empty()) {
+    if (stopped || (active && !raw) || ready.empty() ||
+        parallel.size() >= udp_limit) {
       return;
     }
 #if AE_SUPPORT_RAW_BALANCER
@@ -160,14 +164,32 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
       Schedule(next);
       return;
     }
-    active = selected;
+    // Recheck the selected channel on the scheduler thread at dispatch time.
+    // A serialized head waits until the outstanding UDP writes have drained.
+    bool overlap = !raw && udp_limit > 1 && selected->can_overlap_udp &&
+                   selected->can_overlap_udp();
+    if (overlap) {
+      parallel.push_back(selected);
+    } else if (parallel.empty()) {
+      active = selected;
+    } else {
+      return;
+    }
+    auto in_flight = [&] {
+      return active == selected ||
+             std::find(parallel.begin(), parallel.end(), selected) != parallel.end();
+    };
     auto dispatch = std::move(selected->dispatch);
     auto* action = dispatch();
-    if (stopped || active != selected) {
+    if (stopped || !in_flight()) {
       return;
     }
     if (!action) {
-      active = nullptr;
+      if (overlap) {
+        std::erase(parallel, selected);
+      } else {
+        active = nullptr;
+      }
       selected->dispatch = std::move(dispatch);
       selected->retry = now + std::chrono::milliseconds{10};
       Schedule(now);
@@ -180,13 +202,13 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
 #endif
     std::erase(ready, selected);
     auto weak = weak_from_this();
-    completion =
+    selected->completion =
         action->status_event().Subscribe([weak, selected](auto status) {
-          if (auto self = weak.lock(); self && self->active == selected) {
+          if (auto self = weak.lock(); self && !self->stopped) {
             self->Complete(selected, status);
           }
         });
-    if (raw) {
+    if (raw || overlap) {
       Schedule(now);
     }
   }
@@ -207,9 +229,11 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
   }
   void Complete(Entry* entry, WriteAction::Status status) {
     if (active == entry) {
-      completion.Reset();
       active = nullptr;
+    } else {
+      std::erase(parallel, entry);
     }
+    entry->completion.Reset();
 #if AE_SUPPORT_RAW_BALANCER
     if (raw) {
       raw->Removed(entry->flow, static_cast<unsigned>(entry->bytes));
@@ -224,7 +248,8 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
     NotifyWritable();
   }
   void StopEntry(Entry* entry) {
-    if (active == entry) {
+    if (active == entry ||
+        std::find(parallel.begin(), parallel.end(), entry) != parallel.end()) {
       entry->stop_requested = true;
       return;
     }
@@ -254,14 +279,21 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
       return true;
     });
     if (active && active->owner == owner) {
-      completion.Reset();
       if (std::find(cancelled.begin(), cancelled.end(), active) ==
           cancelled.end()) {
         cancelled.push_back(active);
       }
       active = nullptr;
     }
+    std::erase_if(parallel, [&](auto* item) {
+      if (item->owner != owner) return false;
+      if (std::find(cancelled.begin(), cancelled.end(), item) == cancelled.end()) {
+        cancelled.push_back(item);
+      }
+      return true;
+    });
     for (auto* item : cancelled) {
+      item->completion.Reset();
 #if AE_SUPPORT_RAW_BALANCER
       if (raw) {
         raw->Removed(item->flow, static_cast<unsigned>(item->bytes));
@@ -286,6 +318,8 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
   AeContext context;
   ActionPool<AeContext, Entry, 64> entries;
   std::vector<Entry*> ready;
+  std::vector<Entry*> parallel;
+  std::size_t const udp_limit = udp_send_experiment::ActiveLimit();
   Entry* active{};
   std::size_t queued_bytes{};
   bool stopped{};
@@ -293,7 +327,6 @@ struct PrioritySendQueue::Impl : std::enable_shared_from_this<Impl> {
   TaskSubscription pump;
   TimePoint scheduled{TimePoint::max()};
   TaskSubscription credits;
-  Subscription completion;
 };
 void PrioritySendQueue::Impl::Entry::Stop() noexcept {
   if (auto queue_owner = queue.lock()) {
@@ -375,7 +408,8 @@ PrioritySendQueue::~PrioritySendQueue() {
   impl_->stopped = true;
   impl_->pump.Reset();
   impl_->credits.Reset();
-  impl_->completion.Reset();
+  if (impl_->active) impl_->active->completion.Reset();
+  for (auto* entry : impl_->parallel) entry->completion.Reset();
   while (impl_->raw && (impl_->active || !impl_->ready.empty())) {
     impl_->Cancel(impl_->active ? impl_->active->owner
                                 : impl_->ready.front()->owner);
@@ -388,6 +422,12 @@ bool PrioritySendQueue::CanEnqueue(SendPriority priority,
 WriteAction* PrioritySendQueue::Enqueue(void const* owner,
                                         SendPriority priority,
                                         std::size_t bytes, Dispatch dispatch) {
+  return Enqueue(owner, priority, bytes, std::move(dispatch), {});
+}
+WriteAction* PrioritySendQueue::Enqueue(void const* owner,
+                                        SendPriority priority,
+                                        std::size_t bytes, Dispatch dispatch,
+                                        std::function<bool()> can_overlap_udp) {
   auto self = impl_;
   if (!self->CanEnqueue(priority, bytes)) {
     return nullptr;
@@ -398,6 +438,7 @@ WriteAction* PrioritySendQueue::Enqueue(void const* owner,
     return nullptr;
   }
   entry->queue = self;
+  entry->can_overlap_udp = std::move(can_overlap_udp);
   self->queued_bytes += bytes;
   self->ready.push_back(entry);
   self->Schedule(Now());

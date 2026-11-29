@@ -31,6 +31,9 @@ class PrioritySendQueue {
   bool CanEnqueue(SendPriority priority, std::size_t bytes) const;
   WriteAction* Enqueue(void const* owner, SendPriority priority,
                        std::size_t bytes, Dispatch dispatch);
+  WriteAction* Enqueue(void const* owner, SendPriority priority,
+                       std::size_t bytes, Dispatch dispatch,
+                       std::function<bool()> can_overlap_udp);
   void Cancel(void const* owner);
   Event<void()> const& writable_event() const;
 
