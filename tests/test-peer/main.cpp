@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 #include "aether/config.h"
+#include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 #if AE_SUPPORT_P2P && AE_SUPPORT_LAN && AE_SUPPORT_DIRECT_IP && \
     AE_SUPPORT_HOLE_PUNCH
 #  include "aether-objects/domain_storage/ram_domain_storage.h"
@@ -1188,6 +1189,44 @@ void test_InteractivePacketsOvertakeReadyFilePackets() {
   TEST_ASSERT_EQUAL_UINT(count, dispatches.size());
 }
 
+void test_UdpWritesOverlapAndDrainBeforeSerialWrite() {
+  ClientFixture fixture;
+  PrioritySendQueue queue{AeContext{*fixture.aether}};
+  int owner{};
+  std::vector<std::unique_ptr<HeldPacketWrite>> writes;
+  auto dispatch = [&]() -> WriteAction* {
+    writes.push_back(std::make_unique<HeldPacketWrite>(AeContext{*fixture.aether}));
+    return writes.back().get();
+  };
+  auto tick = [&] { for (int i = 0; i < 32; ++i) fixture.Update(); };
+  for (int i = 0; i < 8; ++i) {
+    TEST_ASSERT_NOT_NULL(queue.Enqueue(&owner, SendPriority::kNormal, 100,
+                                       dispatch, [] { return true; }));
+  }
+  TEST_ASSERT_NOT_NULL(queue.Enqueue(&owner, SendPriority::kNormal, 100, dispatch));
+  tick();
+  auto const width = ae::udp_send_experiment::ActiveLimit();
+  TEST_ASSERT_EQUAL_UINT(width, writes.size());
+  if (width == 8) {
+    for (unsigned i = 7; i > 0; --i) writes[i]->Complete();
+    tick();
+    TEST_ASSERT_EQUAL_UINT(8, writes.size());
+    writes.front()->Complete();
+    tick();
+  } else {
+    for (unsigned i = 0; i < 8; ++i) {
+      writes[i]->Complete();
+      tick();
+      TEST_ASSERT_EQUAL_UINT(i + 2, writes.size());
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT(9, writes.size());
+  queue.Cancel(&owner);
+  writes.back()->Complete();
+  tick();
+  TEST_ASSERT_EQUAL_UINT(9, writes.size());
+}
+
 void test_BackgroundCannotFillInteractiveQueueSlots() {
   ClientFixture fixture;
   PrioritySendQueue queue{AeContext{*fixture.aether}};
@@ -1986,6 +2025,7 @@ int main() {
   RUN_TEST(test_RawMissingReceiptsAndGenerationIsolation);
 #  endif
   RUN_TEST(test_InteractivePacketsOvertakeReadyFilePackets);
+  RUN_TEST(test_UdpWritesOverlapAndDrainBeforeSerialWrite);
   RUN_TEST(test_BackgroundCannotFillInteractiveQueueSlots);
 #  if AE_ENABLE_STREAM_HIERARCHY
   RUN_TEST(test_FileVideoHierarchyKeepsKeyboardInteractive);

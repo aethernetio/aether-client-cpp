@@ -31,6 +31,7 @@
 
 #include "aether/client_messages/client_messages_tele.h"
 #include "aether/client_messages/p2p_stream_write_budget.h"
+#include "aether/transport/system_sockets/udp/udp_send_experiment.h"
 #include "aether/peer/peer_serialization.h"
 #include "aether/peer/peer_transport.h"
 
@@ -505,11 +506,22 @@ WriteAction* P2pStream::OnWrite(AeMessage&& message) {
   WriteAction* action{};
   if (queue.CanEnqueue(send_policy_.priority, message.data.size() + 128)) {
     auto bytes = message.data.size() + 128;
-    action = queue.Enqueue(this, send_policy_.priority, bytes,
-                           [this, message = std::move(message),
-                            prepared = std::optional<AeMessage>{}]() mutable {
-                             return SendNow(message, prepared);
-                           });
+    auto dispatch = [this, message = std::move(message),
+                     prepared = std::optional<AeMessage>{}]() mutable {
+      return SendNow(message, prepared);
+    };
+    static bool const parallel_cloud_udp = udp_send_experiment::ActiveLimit() > 1;
+    if (parallel_cloud_udp) {
+      action = queue.Enqueue(this, send_policy_.priority, bytes,
+                             std::move(dispatch), [this] {
+        auto path = InspectSendPathTransport();
+        return path.linked_udp_endpoint && !path.linked_tcp_endpoint &&
+               !path.direct_udp_endpoint;
+      });
+    } else {
+      action = queue.Enqueue(this, send_policy_.priority, bytes,
+                             std::move(dispatch));
+    }
   }
   bool writable = queue.CanEnqueue(send_policy_.priority,
                                    send_policy_.max_packet_bytes + 128);
