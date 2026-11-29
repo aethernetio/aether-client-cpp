@@ -189,6 +189,11 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
   }
 #  ifdef __ANDROID__
   constexpr bool trace_buffer = true;
+#  elif defined(_WIN32)
+  char trace[2]{};
+  bool const trace_buffer =
+      GetEnvironmentVariableA("AE_UDP_SOCKET_TRACE", trace, sizeof trace) == 1 &&
+      trace[0] == '1';
 #  else
   auto const* trace = std::getenv("AE_UDP_SOCKET_TRACE");
   bool const trace_buffer = trace && std::strcmp(trace, "1") == 0;
