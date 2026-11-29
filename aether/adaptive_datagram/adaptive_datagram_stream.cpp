@@ -188,6 +188,10 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   void ResetPath() {
     path_started_at_ = clock();
     controller.ResetPath(path_started_at_);
+    if (flights.empty() && Queued() == 0) {
+      controller.Update(path_started_at_, Duration{0}, false,
+                        adaptive_datagram::RateController::SendDemand::kIdle);
+    }
     latest_path_latency = Duration{0};
     last_live_sample = 0;
     delivery_measurement_at_.reset();
