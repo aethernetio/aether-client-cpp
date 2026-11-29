@@ -213,6 +213,7 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
   metrics_.rtt = rtt;
   metrics_.feedback_stale = false;
   stale_reduced_ = false;
+  feedback_timeout_pending_ = false;
   RefreshConstraints(last_queue_age_);
 }
 
@@ -240,13 +241,10 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   metrics_.feedback_stale = rate_controller_internal::Elapsed(
       now, feedback_reference, config_.feedback_timeout);
   RefreshConstraints(local_queue_age);
-  // The last flight can expire between control steps. Respond to an actual
-  // missing ACK once as soon as its timeout elapses.
+  // The last flight can expire between control steps. Keep its missing ACK
+  // as evidence until the next step or a fresh feedback report.
   if (sender_active && metrics_.feedback_stale && !stale_reduced_) {
-    DecreaseRate(2);
-    last_decrease_at_ = now;
-    last_rate_change_at_ = now;
-    stale_reduced_ = true;
+    feedback_timeout_pending_ = true;
   }
   if (!rate_controller_internal::Elapsed(now, last_control_at_,
                                          config_.control_interval)) {
@@ -273,8 +271,15 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
           config_.max_loss_per_mille *
               static_cast<std::uint64_t>(metrics_.window_samples);
 
-  if (metrics_.feedback_stale) {
+  if (metrics_.feedback_stale || feedback_timeout_pending_) {
     healthy_intervals_ = 0;
+    if (feedback_timeout_pending_) {
+      DecreaseRate(2);
+      last_decrease_at_ = now;
+      last_rate_change_at_ = now;
+      stale_reduced_ = true;
+      feedback_timeout_pending_ = false;
+    }
     return;
   }
   auto const fresh_loss =
@@ -364,6 +369,7 @@ void RateController::ResetPath(TimePoint now) {
   loss_generation_ = 0;
   evaluated_loss_generation_ = 0;
   stale_reduced_ = false;
+  feedback_timeout_pending_ = false;
   healthy_intervals_ = 0;
   latest_latency_ = Duration::zero();
   pending_latency_violation_ = false;
