@@ -111,6 +111,28 @@ void test_LocalSuccessDoesNotHideNetworkLoss() {
   TEST_ASSERT_TRUE(pair.first.rate_bytes_per_second() < 64000);
 }
 
+void test_IdleStreamStartsAndResumesAtItsPreviousRate() {
+  Pair pair;
+  auto const rate = pair.first.rate_bytes_per_second();
+  // The scheduler may sleep between linking the path and the first write.
+  pair.network.AdvanceTo(pair.network.now() + 2s);
+  pair.first.Write(DataBuffer{1});
+  pair.Step();
+  TEST_ASSERT_FALSE(pair.first.metrics().feedback_stale);
+  TEST_ASSERT_TRUE(pair.first.rate_bytes_per_second() == rate);
+  pair.Run(200);
+  TEST_ASSERT_EQUAL(1, pair.first.statistics().delivered);
+
+  for (unsigned i = 0; i < 3; ++i) {
+    pair.Run(2000);
+    TEST_ASSERT_TRUE(pair.first.rate_bytes_per_second() == rate);
+    pair.first.Write(DataBuffer{2});
+    pair.Run(200);
+    TEST_ASSERT_EQUAL(i + 2, pair.first.statistics().delivered);
+    TEST_ASSERT_TRUE(pair.first.rate_bytes_per_second() == rate);
+  }
+}
+
 void test_DuplicatesAndReorderingDoNotDuplicateMessages() {
   Pair pair;
   EmulatedDatagramProfile profile;
@@ -575,6 +597,7 @@ int test_adaptive_stream() {
   RUN_TEST(test_P2pAdaptiveRequiresAnActualLinkedUdpEndpoint);
   RUN_TEST(test_P2pAdaptiveRejectsTcpAndMixedRouteFailover);
   RUN_TEST(test_LocalSuccessDoesNotHideNetworkLoss);
+  RUN_TEST(test_IdleStreamStartsAndResumesAtItsPreviousRate);
   RUN_TEST(test_DuplicatesAndReorderingDoNotDuplicateMessages);
   RUN_TEST(test_LateDataIsNotDeliveredToApplication);
   RUN_TEST(test_LostFeedbackIsRepeatedWithoutDuplicatingPayload);
