@@ -191,6 +191,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     latest_path_latency = Duration{0};
     last_live_sample = 0;
     delivery_measurement_at_.reset();
+    measurement_saw_idle_ = true;
     peer_measurement_at_ = 0;
     acknowledged_wire_bytes_ = 0;
   }
@@ -500,7 +501,15 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         it == pending.end() ? Duration{0}
                             : adaptive_datagram_stream_internal::Elapsed(
                                   now, (*it)->deadline - config.latency_target);
-    controller.Update(now, queue_age);
+    using SendDemand = adaptive_datagram::RateController::SendDemand;
+    auto demand = SendDemand::kBacklogged;
+    if (it == pending.end()) {
+      demand = flights.empty() ? SendDemand::kIdle : SendDemand::kInFlight;
+      if (demand == SendDemand::kIdle) {
+        measurement_saw_idle_ = true;
+      }
+    }
+    controller.Update(now, queue_age, false, demand);
 
     if (active == nullptr && lower->stream_info().is_writable &&
         now >= next_send) {
@@ -769,8 +778,13 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       auto const interval = std::max<std::uint64_t>(elapsed, peer_elapsed);
       if (fresh_sample && interval >= config.control_interval.count() &&
           acknowledged_wire_bytes_ != 0) {
+        // Bytes per wall-clock second across an idle period measure the source,
+        // not the available path. They must not cap the next burst.
         controller.ObserveDeliveryRate(
-            now, acknowledged_wire_bytes_ * 1000000 / interval);
+            now, acknowledged_wire_bytes_ * 1000000 / interval,
+            !measurement_saw_idle_ &&
+                interval <= config.feedback_timeout.count());
+        measurement_saw_idle_ = false;
         delivery_measurement_at_ = now;
         peer_measurement_at_ = feedback.reported_at_us;
         acknowledged_wire_bytes_ = 0;
@@ -821,6 +835,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   TimePoint path_started_at_{};
   std::uint64_t peer_measurement_at_{};
   std::uint64_t acknowledged_wire_bytes_{};
+  bool measurement_saw_idle_{true};
   std::uint64_t echo_sent{};
   std::uint64_t received_at{};
   std::uint64_t sampled_sequence{};

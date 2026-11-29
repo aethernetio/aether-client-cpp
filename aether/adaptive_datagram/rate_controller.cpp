@@ -53,6 +53,7 @@ RateController::RateController(Config const& config, TimePoint now)
       path_started_at_{now},
       last_control_at_{now},
       last_feedback_at_{now},
+      feedback_expected_since_{now},
       last_rate_change_at_{now} {
   assert(valid_ && "Adaptive datagram configuration must be valid");
   metrics_.rate = valid_ ? config_.initial_rate_bytes_per_second : 0;
@@ -191,7 +192,8 @@ void RateController::ObserveLatency(Duration latency,
 }
 
 void RateController::ObserveDeliveryRate(TimePoint now,
-                                         std::uint64_t bytes_per_second) {
+                                         std::uint64_t bytes_per_second,
+                                         bool backlogged_interval) {
   if (!valid_ || bytes_per_second == 0 ||
       (delivery_rate_at_ && now <= *delivery_rate_at_)) {
     return;
@@ -199,6 +201,7 @@ void RateController::ObserveDeliveryRate(TimePoint now,
   metrics_.delivery_rate =
       std::min(bytes_per_second, config_.max_rate_bytes_per_second);
   delivery_rate_at_ = now;
+  delivery_rate_from_backlog_ = backlogged_interval;
 }
 
 void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
@@ -214,7 +217,7 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
 }
 
 void RateController::Update(TimePoint now, Duration local_queue_age,
-                            bool lower_blocked) {
+                            bool lower_blocked, SendDemand demand) {
   if (!valid_) {
     return;
   }
@@ -225,8 +228,17 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   now = latest_time_;
   last_queue_age_ = local_queue_age;
   RefreshWindow(now);
+  if (demand == SendDemand::kIdle) {
+    feedback_expected_since_.reset();
+  } else if (!feedback_expected_since_) {
+    // A new burst gets a full feedback timeout, even after a long pause.
+    feedback_expected_since_ = now;
+    stale_reduced_ = false;
+  }
+  auto const feedback_reference = std::max(
+      last_feedback_at_, feedback_expected_since_.value_or(last_feedback_at_));
   metrics_.feedback_stale = rate_controller_internal::Elapsed(
-      now, last_feedback_at_, config_.feedback_timeout);
+      now, feedback_reference, config_.feedback_timeout);
   RefreshConstraints(local_queue_age);
   if (!rate_controller_internal::Elapsed(now, last_control_at_,
                                          config_.control_interval)) {
@@ -257,7 +269,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     healthy_intervals_ = 0;
     // A stalled peer is one observation, not repeated independent congestion.
     // Stop further probing and reduce once until genuine feedback resumes.
-    if (!stale_reduced_) {
+    if (demand != SendDemand::kIdle && !stale_reduced_) {
       DecreaseRate(2);
       last_decrease_at_ = now;
       last_rate_change_at_ = now;
@@ -273,7 +285,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     DecreaseRate(5);  // Reduce by 20%, no more than once per control interval.
     // Only actual congestion can make the observed delivery rate a cap. Using
     // it unconditionally would shrink an application-limited stream forever.
-    if (delivery_rate_at_ &&
+    if (delivery_rate_from_backlog_ && delivery_rate_at_ &&
         !rate_controller_internal::Elapsed(now, *delivery_rate_at_,
                                            config_.feedback_timeout)) {
       auto const drain_rate =
@@ -302,8 +314,9 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
       latest_latency_.count() <=
           static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5;
 
-  if (!healthy_loss || !healthy_delay || !new_outcomes || lower_blocked ||
-      metrics_.history_limited || metrics_.feedback_incomplete) {
+  if (demand != SendDemand::kBacklogged || !healthy_loss || !healthy_delay ||
+      !new_outcomes || lower_blocked || metrics_.history_limited ||
+      metrics_.feedback_incomplete) {
     healthy_intervals_ = 0;
     return;
   }
@@ -345,6 +358,7 @@ void RateController::ResetPath(TimePoint now) {
   last_control_at_ = now;
   last_feedback_at_ = now;
   last_rate_change_at_ = now;
+  feedback_expected_since_ = now;
   outcome_generation_ = 0;
   evaluated_generation_ = 0;
   loss_generation_ = 0;
@@ -358,6 +372,7 @@ void RateController::ResetPath(TimePoint now) {
   window_lost_packets_ = 0;
   delay_samples_.clear();
   delivery_rate_at_.reset();
+  delivery_rate_from_backlog_ = false;
 }
 
 void RateController::TrimHistory(TimePoint now) {
