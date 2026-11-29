@@ -383,6 +383,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     WriteAction* action{};
     PendingWrite* pending{};
     Subscription subscription;
+    std::uint64_t generation{};
     bool busy{};
   };
 
@@ -428,13 +429,17 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     assert(slot != nullptr);
     slot->busy = true;
     slot->pending = write;
+    auto const generation = ++slot->generation;
     auto& action = lower->Write(std::move(wire));
     if (epoch != link_epoch) {
       return;
     }
     slot->action = &action;
     slot->subscription = action.status_event().Subscribe(
-        [this, bytes, slot](WriteAction::Status s) {
+        [this, bytes, slot, generation](WriteAction::Status s) {
+          if (!slot->busy || slot->generation != generation) {
+            return;
+          }
           auto const keep_alive = shared_from_this();
           auto const epoch = link_epoch;
           auto* pending_write = slot->pending;
