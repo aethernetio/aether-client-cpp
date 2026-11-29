@@ -141,6 +141,7 @@ class RateController {
   std::uint64_t loss_generation_{0};
   std::uint64_t evaluated_loss_generation_{0};
   bool stale_reduced_{false};
+  bool feedback_timeout_pending_{false};
   std::uint32_t healthy_intervals_{0};
   Duration latest_latency_{0};
   bool pending_latency_violation_{false};
