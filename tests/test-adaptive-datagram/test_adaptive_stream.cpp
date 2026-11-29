@@ -89,6 +89,28 @@ void test_ProductionUdpTransportWithEmulatedSocketDeliversAndAcknowledges() {
   TEST_ASSERT_TRUE(pair.second.statistics().feedback_sent > 1);
 }
 
+void test_PacingKeepsItsRateWithMillisecondSchedulerUpdates() {
+  Config config;
+  config.initial_rate_bytes_per_second = 2'400'000;
+  config.max_rate_bytes_per_second = config.initial_rate_bytes_per_second;
+  Pair pair{config};
+  EmulatedDatagramProfile link;
+  link.bytes_per_second = 10'000'000;
+  pair.network.SetProfile(0, link);
+
+  for (unsigned ms = 0; ms < 1000; ++ms) {
+    for (unsigned i = 0; i < 4; ++i) {
+      if (pair.first.stream_info().is_writable) {
+        pair.first.Write(DataBuffer(800, 7));
+      }
+    }
+    pair.Step();
+  }
+
+  TEST_ASSERT_GREATER_THAN(2200, pair.received.size());
+  TEST_ASSERT_LESS_THAN(3000, pair.received.size());
+}
+
 void test_LocalSuccessDoesNotHideNetworkLoss() {
   Pair pair;
   EmulatedDatagramProfile profile;
@@ -220,6 +242,27 @@ void test_SelectiveAckReturnsCreditWhileTheFirstPacketIsMissing() {
   TEST_ASSERT_EQUAL(0, stats.in_flight);
   TEST_ASSERT_EQUAL(1, stats.lost + stats.unconfirmed);
   TEST_ASSERT_EQUAL(4, stats.delivered);
+}
+
+void test_ReportedHolesDoNotExhaustSendCreditForTheWholeDeadline() {
+  Config config;
+  config.latency_target = 10s;
+  config.max_in_flight_packets = 32;
+  config.initial_rate_bytes_per_second = 900000;
+  Pair pair{config};
+  EmulatedDatagramProfile link;
+  link.delay = 4ms;
+  link.burst_every = 5;
+  link.burst_length = 2;
+  pair.network.SetProfile(0, link);
+
+  pair.Run(600, true, 1);
+
+  TEST_ASSERT_GREATER_THAN(250, pair.received.size());
+  TEST_ASSERT_EQUAL(0, pair.first.statistics().lost);
+  TEST_ASSERT_EQUAL(0, pair.first.statistics().unconfirmed);
+  TEST_ASSERT_GREATER_THAN(config.max_in_flight_packets,
+                           pair.first.statistics().in_flight);
 }
 
 void test_WideWindowReturnsEveryCreditAfterLostReports() {
@@ -613,7 +656,7 @@ struct HeldDatagramStream final : ByteIStream {
     return *writes.back();
   }
   StreamInfo stream_info() const override {
-    return StreamInfo{1200, 1200, false, LinkState::kLinked, true};
+    return StreamInfo{1200, 1200, false, link_state, writable};
   }
   StreamUpdateEvent const& stream_update_event() override { return updated; }
   OutDataEvent const& out_data_event() override { return output; }
@@ -626,6 +669,8 @@ struct HeldDatagramStream final : ByteIStream {
   std::vector<std::unique_ptr<HeldWrite>> writes;
   std::vector<TimePoint> submissions;
   std::vector<std::size_t> wire_sizes;
+  LinkState link_state{LinkState::kLinked};
+  bool writable{true};
 };
 
 struct HeldWriteFixture {
@@ -652,6 +697,30 @@ struct HeldWriteFixture {
   HeldDatagramStream lower;
   AdaptiveDatagramStream stream;
 };
+
+void test_WritabilityUpdatesPreserveCongestionState() {
+  Config config;
+  HeldWriteFixture fixture{config};
+  fixture.stream.Write(DataBuffer(100, 7));
+  fixture.Advance();
+  fixture.lower.writes.front()->Complete(WriteAction::Status::kSuccess);
+  fixture.Advance(700ms);
+  auto const reduced = fixture.stream.rate_bytes_per_second();
+  TEST_ASSERT_LESS_THAN(config.initial_rate_bytes_per_second, reduced);
+
+  fixture.lower.writable = false;
+  fixture.lower.updated.Emit();
+  fixture.lower.writable = true;
+  fixture.lower.updated.Emit();
+  TEST_ASSERT_EQUAL(reduced, fixture.stream.rate_bytes_per_second());
+
+  fixture.lower.link_state = LinkState::kLinkError;
+  fixture.lower.updated.Emit();
+  fixture.lower.link_state = LinkState::kLinked;
+  fixture.lower.updated.Emit();
+  TEST_ASSERT_EQUAL(config.initial_rate_bytes_per_second,
+                    fixture.stream.rate_bytes_per_second());
+}
 
 void test_BoundedLocalWritesReleaseCreditOnEachTerminal() {
   auto const limit = udp_send_experiment::ActiveLimit();
@@ -712,9 +781,11 @@ int test_adaptive_stream() {
   using namespace ae::test_adaptive_stream;  // NOLINT: Unity suite entry.
   UNITY_BEGIN();
   RUN_TEST(test_BoundedLocalWritesReleaseCreditOnEachTerminal);
+  RUN_TEST(test_WritabilityUpdatesPreserveCongestionState);
   RUN_TEST(test_SlotWindowPreservesPacingAndUnlink);
   RUN_TEST(
       test_ProductionUdpTransportWithEmulatedSocketDeliversAndAcknowledges);
+  RUN_TEST(test_PacingKeepsItsRateWithMillisecondSchedulerUpdates);
   RUN_TEST(test_P2pAdaptiveRequiresAnActualLinkedUdpEndpoint);
   RUN_TEST(test_P2pAdaptiveRejectsTcpAndMixedRouteFailover);
   RUN_TEST(test_LocalSuccessDoesNotHideNetworkLoss);
@@ -723,6 +794,7 @@ int test_adaptive_stream() {
   RUN_TEST(test_LateDataIsNotDeliveredToApplication);
   RUN_TEST(test_LostFeedbackIsRepeatedWithoutDuplicatingPayload);
   RUN_TEST(test_SelectiveAckReturnsCreditWhileTheFirstPacketIsMissing);
+  RUN_TEST(test_ReportedHolesDoNotExhaustSendCreditForTheWholeDeadline);
   RUN_TEST(test_WideWindowReturnsEveryCreditAfterLostReports);
   RUN_TEST(test_CompactFeedbackPreservesReceiptsAndReducesReverseBytes);
   RUN_TEST(test_ReceiptPagePackedAndDenseBoundaries);
