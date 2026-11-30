@@ -40,6 +40,8 @@ void LoginApi::LoginByAlias(Uid const& alias, SubApi<AuthorizedApi> sub_api) {
   ClientMethod<&LoginApi::LoginByAlias>(alias, std::move(enc_data));
 }
 
+void LoginApi::GetTimeUtc() { ClientMethod<&LoginApi::GetTimeUtc>(); }
+
 void LoginApi::GetMyIp() { ClientMethod<&LoginApi::GetMyIp>(); }
 
 

@@ -19,6 +19,7 @@
 
 #include <map>
 #include <memory>
+#include <tuple>
 
 #include "aether-objects/ptr/ptr.h"
 #include "aether-objects/ptr/ptr_view.h"
@@ -51,12 +52,25 @@ class P2pMessageStreamManager {
   P2pPortHandle CreatePort(Uid const& destination, std::uint32_t stream = 0,
                            PeerService service = {});
   DataBuffer Frame(std::uint32_t stream, DataBuffer data,
-                   PeerService service = {});
+                   PeerService service = {}, std::uint64_t* number = nullptr);
+#if AE_SUPPORT_P2P
+  std::shared_ptr<PeerRouteHandover> TrackHandover(Uid const& peer, bool lan,
+                                                   bool direct, bool punch,
+                                                   bool udp_only);
+  void RequestDirectReceipt(PeerRouteHandover& handover, PeerPath const& path,
+                            std::uint64_t number);
+#endif
   void AttachPeer();
   void RetainPeerRoute(Uid const& destination, bool keep_backup,
-                       bool hole_punching = true);
+                       bool hole_punching = true,
+                       bool lan = AE_SUPPORT_LAN != 0,
+                       bool direct_ip = AE_SUPPORT_DIRECT_IP != 0,
+                       bool udp_only = false);
   void ReleasePeerRoute(Uid const& destination, bool keep_backup,
-                        bool hole_punching = true);
+                        bool hole_punching = true,
+                        bool lan = AE_SUPPORT_LAN != 0,
+                        bool direct_ip = AE_SUPPORT_DIRECT_IP != 0,
+                        bool udp_only = false);
   void AttachRendezvous();
   Event<void()> const& route_changed_event() const {
     return route_changed_event_;
@@ -72,6 +86,15 @@ class P2pMessageStreamManager {
 
   void NewMessageReceived(AeMessage const& message,
                           PeerRoute route = PeerRoute::kCloud);
+  void Deliver(Uid const& sender, DataBuffer const& frame, PeerRoute route,
+               Uid const* session);
+#if AE_SUPPORT_P2P
+  void ReceiveDirect(Uid const& sender, DataBuffer const& frame,
+                     PeerPath const& path);
+  void SendReceipt(Uid const& peer, Uid const& session,
+                   PeerDeliveryReceipt const& receipt);
+  PeerReceiptHistory& ReceiptHistory(Uid const& peer, Uid const& session);
+#endif
   void CleanUpPorts();
 
   using PortsMap = std::map<std::pair<Uid, std::uint32_t>,
@@ -89,8 +112,28 @@ class P2pMessageStreamManager {
   Subscription peer_received_sub_;
   Subscription peer_updates_sub_;
   Event<void()> route_changed_event_;
-  std::map<Uid, std::pair<std::size_t, std::size_t>> route_users_;
+  struct RouteUsers {
+    std::size_t with_backup{};
+    std::size_t without_backup{};
+#if AE_SUPPORT_P2P
+    std::array<std::size_t, 8> tcp_route_masks{};
+    std::uint8_t TcpPolicies() const;
+#endif
+  };
+  std::map<Uid, RouteUsers> route_users_;
   std::map<Uid, std::size_t> hole_users_;
+#if AE_SUPPORT_P2P
+  // Streams to one peer with identical eligible paths share the cutover.
+  std::map<std::tuple<Uid, bool, bool, bool, bool>,
+           std::weak_ptr<PeerRouteHandover>>
+      handovers_;
+  struct IngressHistory {
+    PeerReceiptHistory receipts;
+    std::uint64_t last_used{};
+  };
+  std::map<std::pair<Uid, Uid>, IngressHistory> ingress_;
+  std::uint64_t ingress_clock_{};
+#endif
   PeerDeliveryWindow receive_window_;
   Uid delivery_epoch_{};
   std::uint64_t delivery_number_{};

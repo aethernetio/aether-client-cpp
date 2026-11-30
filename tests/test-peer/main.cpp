@@ -15,14 +15,20 @@
 #  include "aether/adapter_registry.h"
 #  include "aether/ae_actions/ping.h"
 #  include "aether/aether.h"
+#  include "aether/api_protocol/details/packet_reader.h"
+#  include "aether/channels/channel.h"
 #  include "aether/client.h"
+#  include "aether/client_messages/p2p_adaptive_datagram_stream.h"
 #  include "aether/client_messages/p2p_message_stream.h"
+#  include "aether/client_messages/p2p_message_stream_manager.h"
 #  include "aether/client_messages/raw_resource.h"
 #  include "aether/connection_manager/client_cloud_manager.h"
 #  include "aether/connection_manager/peer_presence_query.h"
 #  include "aether/crypto.h"
 #  include "aether/crypto/key_gen.h"
+#  include "aether/crypto/sync_crypto_provider.h"
 #  include "aether/env.h"
+#  include "aether/executors/executors.h"
 #  include "aether/peer/peer_crypto.h"
 #  include "aether/peer/peer_delivery.h"
 #  include "aether/peer/peer_protocol.h"
@@ -31,6 +37,7 @@
 #  include "aether/peer/peer_write_action.h"
 #  include "aether/peer/rendezvous_broker.h"
 #  include "aether/peer/rendezvous_client.h"
+#  include "tests/test-peer/peer_fixture.h"
 #  include "aether/streams/stream_hierarchy.h"
 #  ifdef _WIN32
 #    include <winsock2.h>
@@ -38,6 +45,11 @@
 #    include <cerrno>
 #  endif
 namespace ae {
+struct P2pMessageStreamManagerTestAccess {
+  static void Relay(P2pMessageStreamManager& manager, AeMessage const& message) {
+    manager.NewMessageReceived(message);
+  }
+};
 struct PeerUdpTestHelper {
   static PeerSendResult Classify(int error) {
     return PeerUdp::ClassifySendFailure(error);
@@ -45,49 +57,6 @@ struct PeerUdpTestHelper {
 };
 }  // namespace ae
 namespace ae::test_peer {
-struct Authority {
-  PeerKeyPair root{GeneratePeerSigningKey()};
-  PeerKeyPair server{GeneratePeerSigningKey()};
-  PeerIdentity Issue() const {
-    auto pair = GeneratePeerSigningKey();
-    PeerIdentity identity;
-    identity.private_key = pair.private_key;
-    identity.certificate.uid = RandomPeerToken();
-    identity.certificate.public_key = pair.public_key;
-    identity.certificate.server_key = SignedKey{
-        server.public_key,
-        SignPeerBytes(root.private_key,
-                      {server.public_key.Data(), server.public_key.Size()})};
-    identity.certificate.signature = SignPeerBytes(
-        server.private_key,
-        PeerEncode(identity.certificate.uid, identity.certificate.public_key));
-    identity.certified = true;
-    return identity;
-  }
-};
-struct Context : Env {
-  Context() {
-    policy->ConfigureRxTimings().ForAllPriorities(
-        RxTimingConf::Every(std::chrono::milliseconds{50})
-            .WithWindow(std::chrono::milliseconds{20}));
-    policy->SetOfflineDetectionTimeout(std::chrono::milliseconds{250});
-  }
-  void* find_component(EnvId id) noexcept override {
-    if (id == EnvTypeId<TaskScheduler>::value) {
-      return &scheduler;
-    }
-    if (id == EnvTypeId<EventSystem>::value) {
-      return &events;
-    }
-    return nullptr;
-  }
-  TaskScheduler scheduler;
-  EventSystem events;
-  RamDomainStorage storage;
-  Domain domain{storage, this};
-  ClientConnectivityPolicy::ptr policy{
-      ClientConnectivityPolicy::ptr::Create(CreateWith{domain})};
-};
 void test_UdpSendClassifiesSocketPressureAsBackpressure() {
 #  ifdef _WIN32
   TEST_ASSERT_TRUE(PeerUdpTestHelper::Classify(WSAEWOULDBLOCK) ==
@@ -287,7 +256,7 @@ class SignalStream final : public ByteIStream {
         updated_{context},
         writes_{context} {}
   WriteAction& Write(DataBuffer&& wire) override {
-    auto* action = writes_.Create(context_, true);
+    auto* action = held_write ? held_write : writes_.Create(context_, true);
     if (!action) {
       throw std::runtime_error("Test signaling capacity exceeded");
     }
@@ -295,13 +264,15 @@ class SignalStream final : public ByteIStream {
     return *action;
   }
   StreamInfo stream_info() const override {
-    return {1000, 16000, false, LinkState::kLinked, true};
+    return {1000, 16000, reliable, LinkState::kLinked, true};
   }
   StreamUpdateEvent const& stream_update_event() override { return updated_; }
   OutDataEvent const& out_data_event() override { return output_; }
   void Restream() override {}
   void Receive(DataBuffer const& wire) { output_.Emit(wire); }
   std::function<void(DataBuffer)> send;
+  WriteAction* held_write{};
+  bool reliable{};
 
  private:
   AeContext context_;
@@ -334,7 +305,13 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
                        context.policy.Load()};
   PeerUdp unanswered{Address{IpV4Addr{{127, 0, 0, 1}}}, 0};
   if (congested) {
-    auto socket = first.punch_sockets().front();
+    auto sockets = first.punch_sockets();
+    auto chosen = std::find_if(sockets.begin(), sockets.end(), [&](auto const& s) {
+      return s.lane == PunchLane::kStandard &&
+             s.local.address == unanswered.local();
+    });
+    TEST_ASSERT_TRUE(chosen != sockets.end());
+    auto const& socket = *chosen;
     PunchPlan stale{
         settings.app_id, {}, RandomPeerToken(), RandomPeerToken(), {}};
     for (unsigned i = 0; i < 32; ++i) {
@@ -346,7 +323,7 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
            {Address{IpV4Addr{{127, 0, 0, 1}}}, unanswered.port()},
            true});
     }
-    first.BeginPunch(stale);
+    TEST_ASSERT_TRUE(first.BeginPunch(stale));
     auto until =
         std::chrono::steady_clock::now() + std::chrono::milliseconds{2100};
     while (std::chrono::steady_clock::now() < until) {
@@ -853,6 +830,377 @@ AddressPort LoopbackEndpoint(PeerTransport& transport) {
     }
   }
   throw std::runtime_error("Loopback interface unavailable");
+}
+
+void test_HandoverRequiresDistinctDeliveriesFromTheCurrentSession() {
+  PeerRouteHandover handover;
+  auto first = RandomPeerToken(), second = RandomPeerToken(),
+       epoch = RandomPeerToken();
+  auto now = PeerRouteHandover::Clock::time_point{};
+  constexpr auto retry = std::chrono::seconds{2};
+  auto sample = [&](std::uint64_t n) {
+    return handover.RequestReceipt(first, {epoch, n}, now, retry);
+  };
+  handover.Select(first);
+  TEST_ASSERT_TRUE(sample(1));
+  TEST_ASSERT_FALSE(sample(1));
+  TEST_ASSERT_FALSE(handover.Confirm(second, {epoch, 1}));
+  TEST_ASSERT_FALSE(handover.Confirm(first, {RandomPeerToken(), 1}));
+  TEST_ASSERT_FALSE(handover.Confirm(first, {epoch, 1}));
+  TEST_ASSERT_FALSE(handover.Confirm(first, {epoch, 1}));
+  TEST_ASSERT_FALSE(sample(1));
+  TEST_ASSERT_FALSE(handover.Confirmed(first));  // A single sparse message.
+  TEST_ASSERT_TRUE(sample(2));
+  TEST_ASSERT_TRUE(sample(3));
+  TEST_ASSERT_FALSE(sample(4));
+  TEST_ASSERT_FALSE(handover.Confirm(first, {epoch, 3}));
+  now += retry;
+  TEST_ASSERT_TRUE(sample(4));  // The unanswered sample for 2 was replaced.
+  TEST_ASSERT_FALSE(handover.Confirm(first, {epoch, 2}));
+  TEST_ASSERT_TRUE(handover.Confirm(first, {epoch, 4}));
+  TEST_ASSERT_TRUE(handover.Confirmed(first));
+  TEST_ASSERT_FALSE(sample(5));
+  handover.Select(second);
+  TEST_ASSERT_FALSE(handover.Confirmed(first));
+  TEST_ASSERT_FALSE(handover.Confirm(first, {epoch, 4}));
+  handover.Select({});
+  handover.Select(first);
+  TEST_ASSERT_FALSE(handover.Confirmed(first));
+}
+
+void test_DirectPayloadLimitMatchesAuthenticatedRecord() {
+  HandshakePair pair;
+  TEST_ASSERT_TRUE(pair.Run());
+  auto limit = MaxDirectPeerPayload();
+  for (auto size : {limit, limit + 1}) {
+    PeerDelivery data{kPeerDeliveryRaw, RandomPeerToken(), 1, 1,
+                      DataBuffer(size)};
+    auto record =
+        pair.initiator->Protect(PeerSessionMethod::kData, PeerEncode(data));
+    TEST_ASSERT_TRUE(record.has_value());
+    TEST_ASSERT_TRUE((PeerRootApi::Pack(*record).size() <= kPeerWireBudget) ==
+                     (size == limit));
+  }
+}
+
+class HandoverRelayChannel final : public Channel {
+  AE_OBJECT(HandoverRelayChannel, Channel, 0)
+  HandoverRelayChannel() = default;
+
+ public:
+  HandoverRelayChannel(ObjProp prop, SignalStream*& transport,
+                       std::function<void(DataBuffer)> forward)
+      : Channel{prop}, transport_{&transport}, forward_{std::move(forward)} {
+    transport_properties_.max_packet_size = 16000;
+    transport_properties_.rec_packet_size = 1000;
+  }
+  AE_OBJECT_REFLECT()
+  TransportBuildSender TransportBuilder() override {
+    auto stream = std::make_unique<SignalStream>(AeContext{*this});
+    stream->send = forward_;
+    stream->reliable = true;
+    *transport_ = stream.get();
+    return ex::just(std::unique_ptr<ByteIStream>{std::move(stream)});
+  }
+  std::optional<Endpoint> endpoint() const override {
+#  if AE_SUPPORT_TCP
+    return Endpoint{{IpV4Addr{{127, 0, 0, 1}}, 711}, Protocol::kTcp};
+#  else
+    return {};
+#  endif
+  }
+
+ private:
+  SignalStream** transport_{};
+  std::function<void(DataBuffer)> forward_;
+};
+
+class HandoverRelayKey final : public ISyncKeyProvider {
+ public:
+  explicit HandoverRelayKey(Key key) : key_{std::move(key)} {}
+  Key GetKey() const override { return key_; }
+  CryptoNonce const& Nonce() const override { return nonce_; }
+
+ private:
+  Key key_;
+  CryptoNonce nonce_{};
+};
+
+void test_RelayFirstHandoverContinuesWhileRelayWriteIsPending() {
+  ClientFixture fixture;
+  auto app = RandomPeerToken();
+  auto sender = fixture.Add(fixture.ca.Issue(), "handover-a", app);
+  auto receiver = fixture.Add(fixture.ca.Issue(), "handover-b", app);
+  AeContext context{*fixture.aether};
+  constexpr ServerId server_id{711};
+  constexpr std::uint32_t stream_id{72};
+  auto& sm = sender->message_stream_manager();
+  auto& rm = receiver->message_stream_manager();
+  auto port = rm.CreatePort(sender->uid(), stream_id);
+  std::vector<unsigned> delivered;
+  Subscription receiving =
+      port.out_data_event().Subscribe([&](DataBuffer const& data) {
+        if (data.size() == 1) {
+          delivered.push_back(data.front());
+        }
+      });
+  auto server = Server::ptr::Create(CreateWith{fixture.domain}, server_id,
+                                    std::vector<Endpoint>{},
+                                    fixture.aether->adapter_registry);
+  auto cloud = Cloud::ptr::Create(CreateWith{fixture.domain});
+  SignalStream* relay{};
+  std::vector<PeerDelivery> relayed;
+  SyncDecryptProvider decoder{std::make_unique<HandoverRelayKey>(
+      sender->server_state(server_id)->client_to_server())};
+  auto forward = [&](DataBuffer wire) {
+    Uid alias;
+    MessageId root{};
+    DataBuffer cipher;
+    if (!PeerDecode(wire, root, alias, cipher) || root != 5) {
+      return;
+    }
+    auto plaintext = decoder.Decrypt(cipher);
+    PacketReader reader{plaintext};
+    auto method = reader.TryExtract<MessageId>();
+    if (method == MessageId{51}) {
+      if (!reader.TryExtract<PackedSize>()) {
+        return;
+      }
+      method = reader.TryExtract<MessageId>();
+    }
+    if (method != MessageId{6}) {
+      return;
+    }
+    auto msg = reader.TryExtract<AeMessage>();
+    if (msg && msg->uid == receiver->uid()) {
+      PeerDelivery data;
+      if (DecodePeerDelivery(msg->data, data)) {
+        relayed.push_back(std::move(data));
+        P2pMessageStreamManagerTestAccess::Relay(rm,
+                                                 {sender->uid(), msg->data});
+      }
+    }
+  };
+  server->channels = {HandoverRelayChannel::ptr::Create(
+      CreateWith{fixture.domain}, relay, forward)};
+  cloud->AddServer(server);
+  auto wait = [&](auto predicate) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+      fixture.Update();
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return predicate();
+  };
+  class HeldWrite final : public WriteAction {
+   public:
+    explicit HeldWrite(AeContext const& c) : WriteAction{c} {}
+    void Complete() { SetStatus(Status::kSuccess); }
+  } held{context};
+  StreamSendPolicy sending{SendPriority::kNormal, 1700};
+  P2pStream stream{context,
+                   sender.Load(),
+                   receiver->uid(),
+                   sm.CreatePort(receiver->uid(), stream_id),
+                   RequestPolicy::MainServer{},
+                   StreamRoutePolicy{},
+                   sending};
+  // A real destination connection writes encrypted AuthorizedApi::SendMessage
+  // into the in-process relay. No peer endpoint has yet been supplied.
+  stream.Write({0});
+  auto& updates = const_cast<ClientCloudManager::CloudUpdateEvent&>(
+      sender->cloud_manager()->cloud_update_event());
+  updates.Emit(receiver->uid(), Ok<Cloud::ptr const&>{cloud});
+  TEST_ASSERT_TRUE(wait([&] { return delivered.size() == 1; }));
+  TEST_ASSERT_EQUAL_UINT(1, relayed.size());
+  TEST_ASSERT_EQUAL_UINT(0, delivered.front());
+  auto& a = *sender->peer_transport();
+  auto& b = *receiver->peer_transport();
+  a.Connect({receiver->uid(), LoopbackEndpoint(b)});
+  TEST_ASSERT_TRUE(wait([&] {
+    auto path = a.BestPath(receiver->uid());
+    return path && path->protocol == Protocol::kUdp;
+  }));
+  auto path = *a.BestPath(receiver->uid());
+  std::vector<PeerDeliveryId> receipts;
+  Subscription observe = a.path_message_event().Subscribe(
+      [&](Uid const& uid, DataBuffer const& data, PeerPath const& ingress) {
+        auto ack = DecodePeerDeliveryReceipt(data);
+        if (uid == receiver->uid() && ingress.session == path.session && ack &&
+            ack->method == PeerReceiptMethod::kReceived) {
+          receipts.push_back(ack->id);
+        }
+      });
+  // Only this request goes over direct; the data has arrived only via relay.
+  PeerDeliveryId cloud_only{relayed.front().epoch, relayed.front().number};
+  TEST_ASSERT_TRUE(a.SendOnPath(receiver->uid(), path.session,
+                                PeerEncode(PeerDeliveryReceipt{
+                                    PeerReceiptMethod::kRequest, cloud_only})));
+  relay->held_write = &held;
+  unsigned successes{};
+  MultiSubscription writes;
+  auto send = [&](std::uint8_t value) {
+    writes += stream.Write({value}).status_event().Subscribe([&](auto status) {
+      if (status == WriteAction::Status::kSuccess) {
+        ++successes;
+      }
+    });
+  };
+  for (std::uint8_t i = 1; i <= 3; ++i) {
+    send(i);
+    TEST_ASSERT_TRUE(
+        wait([&] { return successes == i && receipts.size() >= i; }));
+  }
+  TEST_ASSERT_TRUE(stream.InspectSendPathTransport().direct_confirmed);
+  TEST_ASSERT_FALSE(held.is_finished());
+  TEST_ASSERT_EQUAL_UINT(4, relayed.size());
+  for (unsigned i = 1; i <= 3; ++i) {
+    TEST_ASSERT_TRUE((receipts[i - 1] ==
+                      PeerDeliveryId{relayed[i].epoch, relayed[i].number}));
+  }
+  send(4);
+  TEST_ASSERT_TRUE(
+      wait([&] { return successes == 4 && delivered.size() == 5; }));
+  TEST_ASSERT_EQUAL_UINT(4, relayed.size());
+  TEST_ASSERT_TRUE((delivered == std::vector<unsigned>{0, 1, 2, 3, 4}));
+  // The late direct copy now satisfies the pending request, without emitting
+  // the already delivered payload a second time.
+  TEST_ASSERT_TRUE(a.SendOnPath(receiver->uid(), path.session,
+                                EncodePeerDelivery(relayed.front())));
+  TEST_ASSERT_TRUE(wait([&] { return receipts.size() == 4; }));
+  TEST_ASSERT_TRUE(receipts.back() == cloud_only);
+  TEST_ASSERT_EQUAL_UINT(5, delivered.size());
+  relay->held_write = nullptr;
+  held.Complete();
+  fixture.Update();
+  TEST_ASSERT_EQUAL_UINT(MaxDirectPeerPayload(),
+                         stream.stream_info().max_element_size);
+  // A native record one byte over the advertised limit either finds a capable
+  // relay or fails the write. A permanent size error must not park the queue.
+  DataBuffer large(MaxDirectPeerPayload() + 1);
+  std::uint32_t rng = 31247;
+  for (auto& byte : large) {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    byte = static_cast<std::uint8_t>(rng);
+  }
+  bool via_relay{};
+  writes += stream.Write(DataBuffer{large})
+                .status_event()
+                .Subscribe([&](auto status) {
+                  via_relay = status == WriteAction::Status::kSuccess;
+                });
+  TEST_ASSERT_TRUE(wait([&] { return via_relay && relayed.size() == 5; }));
+  TEST_ASSERT_TRUE(relayed.back().data == large);
+  P2pStream direct_only{context,
+                        sender.Load(),
+                        receiver->uid(),
+                        sm.CreatePort(receiver->uid(), stream_id + 1),
+                        RequestPolicy::MainServer{},
+                        StreamRoutePolicy{false, true, false, true, false},
+                        sending};
+  bool rejected{};
+  writes += direct_only.Write(std::move(large))
+                .status_event()
+                .Subscribe([&](auto status) {
+                  rejected = status == WriteAction::Status::kFail;
+                });
+  TEST_ASSERT_TRUE(wait([&] { return rejected; }));
+#  if AE_SUPPORT_ADAPTIVE_DATAGRAM && AE_SUPPORT_TCP
+  adaptive_datagram::Config adaptive_config;
+  adaptive_config.max_datagram_size = sending.max_packet_bytes;
+  P2pAdaptiveDatagramStream adaptive_sender{
+      context,
+      sender.Load(),
+      receiver->uid(),
+      sm.CreatePort(receiver->uid(), stream_id + 2),
+      adaptive_config,
+      RequestPolicy::MainServer{},
+      StreamRoutePolicy{},
+      sending};
+  P2pAdaptiveDatagramStream adaptive_receiver{
+      context,
+      receiver.Load(),
+      sender->uid(),
+      rm.CreatePort(sender->uid(), stream_id + 2),
+      adaptive_config,
+      RequestPolicy::MainServer{},
+      StreamRoutePolicy{true, true, false, true, false},
+      sending};
+  updates.Emit(receiver->uid(), Ok<Cloud::ptr const&>{cloud});
+  TEST_ASSERT_TRUE(wait([&] {
+    return adaptive_sender.InspectSendPathTransport().relay_tcp_endpoint &&
+           adaptive_sender.stream_info().is_writable &&
+           adaptive_receiver.stream_info().is_writable;
+  }));
+  auto udp = adaptive_sender.InspectSendPathTransport();
+  TEST_ASSERT_TRUE(udp.direct_udp_endpoint && udp.linked_udp_endpoint);
+  TEST_ASSERT_FALSE(udp.relay_for_payload || udp.linked_tcp_endpoint ||
+                    udp.relay_udp_endpoint);
+  TEST_ASSERT_EQUAL_UINT(MaxDirectPeerPayload(),
+                         udp.aggregated.max_element_size);
+  // Adaptive's 96-byte protocol allowance is applied to the native payload
+  // limit once; the budget for encrypted relay SendMessage does not apply.
+  TEST_ASSERT_EQUAL_UINT(MaxDirectPeerPayload() - 96,
+                         adaptive_sender.stream_info().max_element_size);
+  DataBuffer maximum(adaptive_sender.stream_info().max_element_size, 0x51);
+  bool adaptive_received{};
+  auto on_adaptive = Subscription{adaptive_receiver.out_data_event().Subscribe(
+      [&](DataBuffer const& bytes) { adaptive_received = bytes == maximum; })};
+  adaptive_sender.Write(DataBuffer{maximum});
+  TEST_ASSERT_TRUE(wait([&] { return adaptive_received; }));
+  TEST_ASSERT_EQUAL_UINT(5, relayed.size());
+  TEST_ASSERT_TRUE(adaptive_sender.transport_statistics()[0].sent_messages ==
+                   0);
+#  endif
+
+  // Drop both native transports while preserving the original stream, its
+  // receive port, client identities and linked destination relay.
+  TEST_ASSERT_TRUE(stream.InspectSendPathTransport().direct_confirmed);
+  observe.Reset();
+  sender->ConfigurePeer(sender->peer_settings());
+  receiver->ConfigurePeer(receiver->peer_settings());
+  auto fallback = stream.InspectSendPathTransport();
+  TEST_ASSERT_TRUE(fallback.relay_for_payload);
+  TEST_ASSERT_FALSE(fallback.direct_udp_endpoint ||
+                    fallback.direct_tcp_endpoint || fallback.direct_confirmed);
+  auto const before_fallback = relayed.size();
+  send(5);
+  TEST_ASSERT_TRUE(
+      wait([&] { return successes == 5 && delivered.size() == 6; }));
+  TEST_ASSERT_EQUAL_UINT(before_fallback + 1, relayed.size());
+  TEST_ASSERT_TRUE(relayed.back().data == DataBuffer{5});
+  TEST_ASSERT_EQUAL_UINT(1, std::count(delivered.begin(), delivered.end(), 5u));
+
+  auto& replacement = *sender->peer_transport();
+  replacement.Connect(
+      {receiver->uid(), LoopbackEndpoint(*receiver->peer_transport())});
+  TEST_ASSERT_TRUE(wait([&] {
+    auto next = replacement.BestPath(receiver->uid());
+    return next && next->protocol == Protocol::kUdp &&
+           next->session != path.session;
+  }));
+  auto const new_session = replacement.BestPath(receiver->uid())->session;
+  bool received_new_proof{};
+  Subscription new_receipt = replacement.path_message_event().Subscribe(
+      [&](Uid const& uid, DataBuffer const& frame, PeerPath const& ingress) {
+        auto receipt = DecodePeerDeliveryReceipt(frame);
+        auto const& last = relayed.back();
+        if (uid == receiver->uid() && ingress.session == new_session &&
+            last.data == DataBuffer{6} && receipt &&
+            receipt->method == PeerReceiptMethod::kReceived &&
+            receipt->id == PeerDeliveryId{last.epoch, last.number}) {
+          received_new_proof = true;
+        }
+      });
+  send(6);
+  TEST_ASSERT_TRUE(wait([&] { return successes == 6 && received_new_proof; }));
+  TEST_ASSERT_EQUAL_UINT(before_fallback + 2, relayed.size());
+  TEST_ASSERT_EQUAL_UINT(1, std::count(delivered.begin(), delivered.end(), 6u));
+  auto warming = stream.InspectSendPathTransport();
+  TEST_ASSERT_TRUE(warming.direct_udp_endpoint && warming.relay_for_payload);
+  TEST_ASSERT_FALSE(warming.direct_confirmed);
 }
 
 #  ifdef _WIN32
@@ -1995,6 +2343,9 @@ int main() {
   RUN_TEST(test_ForgedCertificateRejected);
   RUN_TEST(test_CipherRejectsTamperingWithoutAdvancingWindow);
   RUN_TEST(test_DeliveryDeduplicatesAcrossRoutes);
+  RUN_TEST(test_HandoverRequiresDistinctDeliveriesFromTheCurrentSession);
+  RUN_TEST(test_DirectPayloadLimitMatchesAuthenticatedRecord);
+  RUN_TEST(test_RelayFirstHandoverContinuesWhileRelayWriteIsPending);
   RUN_TEST(test_MalformedPacketsAreRejected);
   RUN_TEST(test_RealUdpDirectConnectionOffline);
   RUN_TEST(test_StandardRendezvousUsesRegisteredUdpSockets);

@@ -17,6 +17,7 @@ cmake_minimum_required(VERSION 3.18)
 list(APPEND test_srcs
   main.cpp
   test_server_connection_recovery.cpp
+  test_cloud_channel_race.cpp
   test_cloud_quarantine_loop.cpp
   test_cloud_persistence.cpp
   test_registration_root_server_select.cpp

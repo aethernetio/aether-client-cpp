@@ -18,8 +18,7 @@
 
 #include <algorithm>
 #include <cassert>
-
-#include "aether-miscpp/types/method_ptr.h"
+#include <utility>
 
 #include "aether/aether.h"
 #include "aether/channels/channel.h"
@@ -30,11 +29,11 @@
 namespace ae {
 
 ServerConnection::ServerConnection(AeContext const& ae_context,
-                                   Ptr<Server> const& server)
+                                   Ptr<Server> const& server,
+                                   ServerUdpProbe* udp_probe)
     : ae_context_{ae_context},
       server_{server},
-      full_connected_{false},
-      top_channel_{nullptr},
+      udp_probe_{udp_probe},
       out_data_event_{ae_context_},
       stream_update_event_{ae_context_},
       server_error_{ae_context_},
@@ -46,9 +45,7 @@ ServerConnection::ServerConnection(AeContext const& ae_context,
 WriteAction& ServerConnection::Write(DataBuffer&& in_data) {
   // Write allowed only if stream_info.is_writable == true
   assert(stream_info_.is_writable && "Channel is not writable");
-  assert((top_channel_ != nullptr) && "channel connection is not available");
-
-  assert(!!stream_ && "channel stream is not available");
+  assert(active_ != nullptr && active_->stream && "no active channel");
 
   if (auto channel = current_channel(); channel) {
     if (auto endpoint = channel->endpoint()) {
@@ -58,7 +55,20 @@ WriteAction& ServerConnection::Write(DataBuffer&& in_data) {
       stat.wire_sent_bytes += in_data.size();
     }
   }
-  return stream_->Write(std::move(in_data));
+  auto& slot = *active_;
+  auto& write = slot.stream->Write(std::move(in_data));
+  if (udp_ && &slot == &primary_ && !write.is_finished()) {
+    // The socket owns its actions. Keep it alive across an upgrade until each
+    // accepted write has delivered its terminal notification to its caller.
+    ++pending_primary_writes_;
+    primary_writes_ += write.finished_event().Subscribe([this]() {
+      --pending_primary_writes_;
+      if (pending_primary_writes_ == 0 && active_ == udp_.get()) {
+        DeferSelectChannel();
+      }
+    });
+  }
+  return write;
 }
 
 ServerConnection::StreamUpdateEvent const&
@@ -73,8 +83,9 @@ ServerConnection::OutDataEvent const& ServerConnection::out_data_event() {
 }
 
 void ServerConnection::Restream() {
-  // restream means something wrong with current channel
-  ChannelError();
+  if (active_ != nullptr) {
+    ChannelFailed(*active_);
+  }
 }
 
 ServerConnection::ServerErrorEvent const&
@@ -88,7 +99,7 @@ ServerConnection::channel_changed_event() {
 }
 
 Ptr<Channel> ServerConnection::current_channel() const {
-  if (top_channel_ == nullptr) {
+  if (active_ == nullptr) {
     return {};
   }
   // ensure server is alive
@@ -96,7 +107,7 @@ Ptr<Channel> ServerConnection::current_channel() const {
   assert(server && "Server is null");
 
   // ensure channel is alive
-  return top_channel_->channel.Lock();
+  return active_->entry->channel.Lock();
 }
 
 void ServerConnection::InitChannels() {
@@ -130,148 +141,271 @@ void ServerConnection::InitChannels() {
             });
 
   channels_.reserve(channels.size());
+  bool has_udp = false;
+  bool has_tcp = false;
   for (auto const& c : channels) {
-    channels_.emplace_back(c);
+    auto const endpoint = c->endpoint();
+    std::optional<Protocol> protocol;
+    if (endpoint) {
+      protocol = endpoint->protocol;
+      has_udp |= protocol == Protocol::kUdp;
+      has_tcp |= protocol == Protocol::kTcp;
+    }
+    channels_.push_back({c, protocol});
+  }
+  if (udp_probe_ != nullptr && has_udp && has_tcp) {
+    udp_ = std::make_unique<ChannelSlot>();
   }
 }
 
-ChannelEntry* ServerConnection::TopChannel() {
-  auto it = std::find_if(std::begin(channels_), std::end(channels_),
-                         [](auto const& entry) { return !entry.failed; });
-  if (it == std::end(channels_)) {
-    return nullptr;
+void ServerConnection::ChannelSlot::Reset() {
+  build_sub.Reset();
+  state_sub.Reset();
+  data_sub.Reset();
+  build.reset();
+  stream.reset();
+  entry = nullptr;
+}
+
+ChannelEntry* ServerConnection::NextChannel(bool udp) {
+  if (udp_ && !udp) {
+    auto tcp = std::find_if(
+        channels_.begin(), channels_.end(), [](ChannelEntry const& entry) {
+          return !entry.failed && entry.protocol == Protocol::kTcp;
+        });
+    if (tcp != channels_.end()) {
+      return &*tcp;
+    }
   }
-  return &*it;
+  for (auto& entry : channels_) {
+    if (!entry.failed && (!udp_ || (entry.protocol == Protocol::kUdp) == udp)) {
+      return &entry;
+    }
+  }
+  return nullptr;
 }
 
 void ServerConnection::SelectChannel() {
-  // prevent new channel selection while one is active
-  if (channel_select_action_ && !channel_select_action_->is_finished()) {
-    AETHER_TELED_DEBUG("Repeated select channel");
+  if (stream_info_.link_state == LinkState::kLinkError) {
     return;
   }
-
-  AETHER_TELED_DEBUG("Select channel");
-  auto* top = TopChannel();
-  if (top == nullptr) {
-    DeferServerError();
+  if (primary_.entry != nullptr && primary_.entry->failed) {
+    ReleasePrimary();
+  }
+  if (udp_ && udp_->entry != nullptr && udp_->entry->failed) {
+    udp_->Reset();
+  }
+  if (udp_ && active_ == udp_.get()) {
+    // An arbitrary asynchronous TransportBuilder owns its outstanding
+    // operation until terminal completion (or its bounded build deadline).
+    if (primary_.entry != nullptr && primary_.build->is_finished() &&
+        pending_primary_writes_ == 0) {
+      ReleasePrimary();
+    }
     return;
   }
-
-  stream_info_.link_state = LinkState::kUnlinked;
-  stream_info_.is_writable = false;
-  stream_update_event_.Emit();
-
-  channel_select_action_.emplace(ae_context_, *top);
-  channel_select_action_->result_event().Subscribe(
-      [this](ChannelSelectAction::ResultType& res) noexcept {
-        if (res) {
-          ChannelUpdated(channel_select_action_->attempted_channel(),
-                         std::move(res).value());
-        } else {
-          // Mark the channel that was actually being built. top_channel_ is
-          // only set after a successful build and must not be used here.
-          ChannelBuildFailed(channel_select_action_->attempted_channel());
-        }
-      });
-  // Subscribe before Start so a synchronous TransportBuilder result is not
-  // lost.
-  channel_select_action_->Start();
-
-  AETHER_TELED_DEBUG("New channel selected");
-  channel_changed_.Emit();
-  stream_update_event_.Emit();
+  if (udp_ && udp_->entry == nullptr && !retry_udp_) {
+    if (auto* next = NextChannel(true)) {
+      Build(*udp_, *next);
+    } else if (active_ == &primary_) {
+      RetryUdp();
+    }
+  }
+  if (active_ == nullptr) {
+    if (primary_.stream && !primary_.entry->failed) {
+      // UDP can fail while a previously usable TCP socket is still draining.
+      Activate(primary_);
+    } else if (primary_.entry == nullptr) {
+      if (auto* next = NextChannel(false)) {
+        Build(primary_, *next);
+      } else if (!udp_ || udp_->entry == nullptr) {
+        DeferServerError();
+      }
+    }
+  }
 }
 
 void ServerConnection::DeferSelectChannel() {
-  // Must not call SelectChannel() from inside ChannelSelectAction::result
-  // callback: recreating transport_waiter on that stack is unsafe even though
-  // the action is already finished.
-  defer_sub_ = ae_context_.scheduler().Task([this]() {
-    AETHER_TELED_DEBUG("SERVER_CHANNEL_RESELECT_SCHEDULED");
-    SelectChannel();
-  });
-  assert(!!defer_sub_);
+  // A TransportBuilder result, socket read, or write terminal may be on the
+  // stack. Retire/rebuild its owner only after that callback has unwound.
+  if (!defer_sub_) {
+    defer_sub_ = ae_context_.scheduler().Task([this]() {
+      defer_sub_.Reset();
+      SelectChannel();
+    });
+    assert(defer_sub_ && "failed to schedule channel selection");
+  }
 }
 
-void ServerConnection::ChannelUpdated(ChannelEntry& new_channel,
-                                      std::unique_ptr<ByteIStream>&& stream) {
-  AETHER_TELED_DEBUG("Channel updated");
-  top_channel_ = &new_channel;
-  stream_ = std::move(stream);
-  assert(stream_->stream_info().link_state == LinkState::kLinked &&
-         "New channel should be linked");
-
-  // track channel stream_ link error
-  channel_stream_update_sub_ =
-      stream_->stream_update_event().Subscribe([this, s_ = stream_.get()]() {
-        auto info = s_->stream_info();
-        if (info.link_state == LinkState::kLinkError) {
-          ChannelError();
+void ServerConnection::Build(ChannelSlot& slot, ChannelEntry& entry) {
+  slot.entry = &entry;
+  slot.build.emplace(ae_context_, entry);
+  slot.build_sub = slot.build->result_event().Subscribe(
+      [this, &slot](ChannelSelectAction::ResultType& result) {
+        if (!result) {
+          ChannelFailed(slot);
+          return;
+        }
+        slot.stream = std::move(result).value();
+        slot.state_sub = slot.stream->stream_update_event().Subscribe(
+            [this, &slot]() { StreamUpdated(slot); });
+        slot.data_sub = slot.stream->out_data_event().Subscribe(
+            [this, &slot](DataBuffer const& data) { OnRead(slot, data); });
+        if (&slot == udp_.get()) {
+          BeginProbe(ServerUdpProbe::Stage::kReachability);
+        } else if (active_ == nullptr) {
+          Activate(slot);
+        } else {
+          DeferSelectChannel();
         }
       });
-
-  channel_stream_out_data_sub_ = stream_->out_data_event().Subscribe(
-      MethodPtr<&ServerConnection::OnRead>{this});
-
-  auto channel = top_channel_->channel.Lock();
-  assert(channel && "Cahnel is null");
-
-  auto channel_props = channel->transport_properties();
-  stream_info_.is_reliable =
-      (channel_props.reliability == Reliability::kReliable);
-  stream_info_.rec_element_size = channel_props.rec_packet_size;
-  stream_info_.max_element_size = channel_props.max_packet_size;
-
-  // now it's safe to write to server stream_
-  stream_info_.link_state = LinkState::kLinked;
-  stream_info_.is_writable = true;
-  stream_update_event_.Emit();
+  slot.build->Start();
 }
 
-void ServerConnection::ChannelBuildFailed(ChannelEntry& attempted_channel) {
-  AETHER_TELED_ERROR("SERVER_CHANNEL_BUILD_FAILED");
-  channel_stream_update_sub_.Reset();
-  channel_stream_out_data_sub_.Reset();
-  stream_info_.is_writable = false;
-  attempted_channel.failed = true;
-
-  if (full_connected_) {
-    ServerError();
-  } else {
+void ServerConnection::Activate(ChannelSlot& slot) {
+  active_ = &slot;
+  if (&slot == &primary_) {
+    primary_used_ = true;
+  }
+  auto channel = slot.entry->channel.Lock();
+  auto const& props = channel->transport_properties();
+  stream_info_ = {props.rec_packet_size, props.max_packet_size,
+                  props.reliability == Reliability::kReliable,
+                  LinkState::kLinked, slot.stream->stream_info().is_writable};
+  if (std::exchange(ever_active_, true)) {
+    if (&slot == &primary_ && udp_ && stream_info_.is_writable) {
+      Write(udp_probe_->Rebind());
+    }
+    channel_changed_.Emit();
+  }
+  stream_update_event_.Emit();
+  if (udp_) {
     DeferSelectChannel();
+  }
+}
+
+void ServerConnection::StreamUpdated(ChannelSlot& slot) {
+  auto const info = slot.stream->stream_info();
+  if (info.link_state == LinkState::kLinkError) {
+    ChannelFailed(slot);
+  } else if (active_ == &slot) {
+    if (stream_info_.is_writable != info.is_writable) {
+      stream_info_.is_writable = info.is_writable;
+      stream_update_event_.Emit();
+    }
+  } else if (&slot == udp_.get() && !slot.entry->failed) {
+    SendProbe();
+  }
+}
+
+void ServerConnection::ChannelFailed(ChannelSlot& slot) {
+  if (slot.entry->failed) {
+    return;
+  }
+  slot.entry->failed = true;
+  slot.state_sub.Reset();
+  slot.data_sub.Reset();
+  if (&slot == udp_.get()) {
+    probe_timeout_.Reset();
+    probe_write_sub_.Reset();
+    // An authenticated login can update the server's downlink even when its
+    // answer is lost. Rebind the still-working TCP socket in that case.
+    if (active_ == &primary_ && probe_sent_ &&
+        probe_stage_ == ServerUdpProbe::Stage::kAuthenticated &&
+        stream_info_.is_writable) {
+      Write(udp_probe_->Rebind());
+    }
+    probe_sent_ = false;
+  }
+  if (active_ == &slot) {
+    if (&slot == &primary_ && retry_udp_) {
+      // TCP died during the upgrade cooldown; UDP is now a recovery path.
+      retry_udp_.Reset();
+      for (auto& entry : channels_) {
+        if (entry.protocol == Protocol::kUdp) {
+          entry.failed = false;
+        }
+      }
+    }
+    active_ = nullptr;
+    stream_info_ = {};
+    if (full_connected_ && !udp_) {
+      ServerError();
+      return;
+    }
+    full_connected_ = false;
+    stream_update_event_.Emit();
+  }
+  DeferSelectChannel();
+}
+
+void ServerConnection::BeginProbe(ServerUdpProbe::Stage stage) {
+  probe_stage_ = stage;
+  probe_sent_ = false;
+  probe_write_sub_.Reset();
+  auto const timeout =
+      std::clamp(udp_->entry->channel.Lock()->ResponseTimeout(),
+                 Duration{250ms}, Duration{5s});
+  probe_timeout_ = ae_context_.scheduler().DelayedTask(
+      [this]() { ChannelFailed(*udp_); }, timeout);
+  assert(probe_timeout_ && "failed to schedule UDP response deadline");
+  SendProbe();
+}
+
+void ServerConnection::SendProbe() {
+  if (probe_sent_ || !udp_->stream->stream_info().is_writable) {
+    return;
+  }
+  probe_sent_ = true;
+  auto const stage = probe_stage_;
+  auto& write = udp_->stream->Write(udp_probe_->Request(stage));
+  if (active_ != udp_.get() && !udp_->entry->failed && probe_stage_ == stage) {
+    probe_write_sub_ =
+        write.status_event().Subscribe([this](WriteAction::Status status) {
+          if (status != WriteAction::Status::kSuccess) {
+            ChannelFailed(*udp_);
+          }
+        });
+  }
+}
+
+void ServerConnection::RetryUdp() {
+  retry_udp_ = ae_context_.scheduler().DelayedTask(
+      [this]() {
+        retry_udp_.Reset();
+        for (auto& entry : channels_) {
+          if (entry.protocol == Protocol::kUdp) {
+            entry.failed = false;
+          }
+        }
+        SelectChannel();
+      },
+      retry_delay_);
+  assert(retry_udp_ && "failed to schedule a UDP retry");
+  retry_delay_ = std::min(retry_delay_ * 2, std::chrono::seconds{60});
+}
+
+void ServerConnection::ReleasePrimary() {
+  bool const rebind = primary_used_ && udp_ && active_ == udp_.get() &&
+                      stream_info_.is_writable;
+  primary_writes_.Reset();
+  pending_primary_writes_ = 0;
+  primary_used_ = false;
+  primary_.Reset();
+  if (rebind) {
+    // Login packets still queued on TCP can change the server's reply route.
+    // Reaffirm the authenticated UDP binding after old writes have drained.
+    Write(udp_probe_->Rebind());
   }
 }
 
 void ServerConnection::ServerError() {
   AETHER_TELED_ERROR("SERVER_CONNECTION_ERROR");
-  channel_stream_update_sub_.Reset();
-  channel_stream_out_data_sub_.Reset();
-  // TODO: should we also reset connection.stream()
-
+  retry_udp_.Reset();
   stream_info_.link_state = LinkState::kLinkError;
   stream_info_.is_writable = false;
-
   server_error_.Emit();
   stream_update_event_.Emit();
-}
-
-void ServerConnection::ChannelError() {
-  AETHER_TELED_ERROR("Channel error");
-  channel_stream_update_sub_.Reset();
-  channel_stream_out_data_sub_.Reset();
-  stream_info_.is_writable = false;
-
-  if (top_channel_ != nullptr) {
-    top_channel_->failed = true;
-  }
-
-  // if full_connected_ it wasn't channel error but server error
-  if (full_connected_) {
-    ServerError();
-  } else {
-    DeferSelectChannel();
-  }
 }
 
 void ServerConnection::DeferServerError() {
@@ -284,9 +418,8 @@ void ServerConnection::DeferServerError() {
   }
 }
 
-void ServerConnection::OnRead(DataBuffer const& data) {
-  full_connected_ = true;
-  if (auto channel = current_channel(); channel) {
+void ServerConnection::OnRead(ChannelSlot& slot, DataBuffer const& data) {
+  if (auto channel = slot.entry->channel.Lock(); channel) {
     if (auto endpoint = channel->endpoint()) {
       auto& stat = transport_statistics_[*endpoint];
       ++stat.received_messages;
@@ -298,6 +431,27 @@ void ServerConnection::OnRead(DataBuffer const& data) {
         stat.rtt_us = samples.template percentile<50>().count();
       }
     }
+  }
+  if (&slot == udp_.get() && active_ != &slot) {
+    auto const stage = probe_stage_;
+    if (!probe_sent_ || !udp_probe_->Response(stage, data) ||
+        slot.entry->failed) {
+      return;
+    }
+    if (stage == ServerUdpProbe::Stage::kReachability) {
+      BeginProbe(ServerUdpProbe::Stage::kAuthenticated);
+    } else {
+      probe_timeout_.Reset();
+      probe_write_sub_.Reset();
+      full_connected_ = true;
+      Activate(slot);
+    }
+    return;
+  }
+  if (active_ == &slot) {
+    full_connected_ = true;
+  } else if (!primary_used_) {
+    return;
   }
   out_data_event_.Emit(data);
 }

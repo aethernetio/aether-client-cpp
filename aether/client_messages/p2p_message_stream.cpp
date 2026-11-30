@@ -52,6 +52,10 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
   }
 
   WriteAction& Write(AeMessage&& message) override {
+    return SendMessage(message);
+  }
+
+  WriteAction& SendMessage(AeMessage const& message) {
     return cloud_connection_->CallApi(
         ApiCall{[&](ApiContext<AuthorizedApi>& auth_api, auto*) {
           auth_api->SendMessage(message);
@@ -66,9 +70,14 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
   }
 
   void Restream() override { cloud_connection_->Restream(); }
+  bool udp_endpoint() const { return udp_endpoint_; }
+  bool tcp_endpoint() const { return tcp_endpoint_; }
+  bool only_udp() const { return udp_endpoint_ && all_selected_udp_; }
+  bool all_writable() const { return all_writable_; }
 
  private:
   void UpdateServers() {
+    streams_update_sub_.Reset();
     cloud_connection_->ForServers(
         [this](auto* sc) {
           if (auto* con = sc->client_connection(); con != nullptr) {
@@ -82,12 +91,26 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
 
   void UpdateStream() {
     std::vector<StreamInfo> infos;
+    udp_endpoint_ = false;
+    tcp_endpoint_ = false;
+    all_selected_udp_ = true;
+    all_writable_ = true;
     cloud_connection_->ForServers(
         [&](auto* sc) {
           if (auto* con = sc->client_connection(); con != nullptr) {
             auto info = con->stream_info();
             auto channel = con->server_connection().current_channel();
             auto endpoint = channel ? channel->endpoint() : std::nullopt;
+            // CallApi also visits unlinked selected connections. Such a
+            // connection may buffer a write and later come up over TCP.
+            all_selected_udp_ &= info.link_state == LinkState::kLinked &&
+                                 endpoint &&
+                                 endpoint->protocol == Protocol::kUdp;
+            all_writable_ &= info.is_writable;
+            if (endpoint && info.link_state == LinkState::kLinked) {
+              udp_endpoint_ |= endpoint->protocol == Protocol::kUdp;
+              tcp_endpoint_ |= endpoint->protocol == Protocol::kTcp;
+            }
             if (endpoint && endpoint->protocol == Protocol::kUdp) {
               info.max_element_size =
                   MaxP2pStreamRelayPayloadBytesForDatagramBudget(
@@ -160,6 +183,10 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
   RequestPolicy::Variant request_policy_;
 
   StreamInfo stream_info_;
+  bool udp_endpoint_{};
+  bool tcp_endpoint_{};
+  bool all_selected_udp_{};
+  bool all_writable_{};
   OutDataEvent out_data_event_;
   StreamUpdateEvent stream_update_event_;
 
@@ -172,11 +199,11 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
                      Uid destination, P2pPortHandle handle,
                      RequestPolicy::Variant send_request_policy,
                      StreamRoutePolicy route_policy,
+                     StreamSendPolicy send_policy,
 #if AE_SUPPORT_RAW_BALANCER
-                     StreamSendPolicy send_policy, RawSendBinding binding)
-#else
-                     StreamSendPolicy send_policy)
+                     RawSendBinding binding,
 #endif
+                     TransportMode transport_mode)
     : ae_context_{ae_context},
       client_{client},
       destination_{std::move(destination)},
@@ -184,6 +211,7 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
       send_request_policy_{std::move(send_request_policy)},
       route_policy_{route_policy},
       send_policy_{send_policy},
+      transport_mode_{transport_mode},
 #if AE_SUPPORT_RAW_BALANCER
       binding_{std::move(binding)},
 #endif
@@ -221,41 +249,26 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
   });
   client->message_stream_manager().RetainPeerRoute(
       destination_, route_policy_.keep_backup_channels,
-      route_policy_.hole_punching);
+      route_policy_.hole_punching, route_policy_.lan, route_policy_.direct_ip,
+      transport_mode_ == TransportMode::kUdpOnly);
 
   if (handle_) {
     ConnectReceive();
   }
-  ConnectSend();
 #if AE_SUPPORT_P2P
-  {
-    peer_changed_sub_ =
-        client->message_stream_manager().route_changed_event().Subscribe(
-            [this] {
-              auto client = client_.Lock();
-              auto* peer = client ? client->peer_transport() : nullptr;
-              if (peer && peer->BestPath(destination_, route_policy_.lan,
-                                         route_policy_.direct_ip,
-                                         route_policy_.hole_punching)) {
-                buffer_write_.buffer_off();
-                if (!route_policy_.keep_backup_channels) {
-                  get_client_cloud_sub_.Reset();
-                  message_send_stream_.reset();
-                  dest_cloud_conn_.reset();
-                  connecting_cloud_ = false;
-                }
-              } else if (!message_send_stream_ && !connecting_cloud_) {
-                ConnectSend();
-              }
-              stream_update_event_.Emit();
-            });
-    auto* peer = client->peer_transport();
-    if (peer &&
-        peer->BestPath(destination_, route_policy_.lan, route_policy_.direct_ip,
-                       route_policy_.hole_punching)) {
-      buffer_write_.buffer_off();
-    }
+  if (route_policy_.cloud && (route_policy_.lan || route_policy_.direct_ip ||
+                              route_policy_.hole_punching)) {
+    handover_ = client->message_stream_manager().TrackHandover(
+        destination_, route_policy_.lan, route_policy_.direct_ip,
+        route_policy_.hole_punching,
+        transport_mode_ == TransportMode::kUdpOnly);
   }
+  peer_changed_sub_ =
+      client->message_stream_manager().route_changed_event().Subscribe(
+          MethodPtr<&P2pStream::UpdatePeerRoute>{this});
+  UpdatePeerRoute();
+#else
+  ConnectSend();
 #endif
 #if AE_SUPPORT_RAW_BALANCER
   if (binding_.resource) {
@@ -265,7 +278,8 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
     } catch (...) {
       client->message_stream_manager().ReleasePeerRoute(
           destination_, route_policy_.keep_backup_channels,
-          route_policy_.hole_punching);
+          route_policy_.hole_punching, route_policy_.lan,
+          route_policy_.direct_ip, transport_mode_ == TransportMode::kUdpOnly);
       throw;
     }
   }
@@ -274,6 +288,11 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
 
 P2pStream::~P2pStream() {
   send_writable_sub_.Reset();
+  peer_changed_sub_.Reset();
+#if AE_SUPPORT_P2P
+  release_relay_.Reset();
+  pending_relay_writes_.clear();
+#endif
 #if AE_SUPPORT_RAW_BALANCER
   if (raw_flow_) {
     binding_.resource->CloseRawFlow(*raw_flow_, this);
@@ -289,7 +308,8 @@ P2pStream::~P2pStream() {
 #endif
     client->message_stream_manager().ReleasePeerRoute(
         destination_, route_policy_.keep_backup_channels,
-        route_policy_.hole_punching);
+        route_policy_.hole_punching, route_policy_.lan, route_policy_.direct_ip,
+        transport_mode_ == TransportMode::kUdpOnly);
   }
 }
 
@@ -340,8 +360,7 @@ WriteAction* P2pStream::TryWriteRaw(DataBuffer&& data) {
       *raw_flow_, this, bytes, [this, payload = std::move(payload)] {
         auto tag = binding_.resource->NextRawReceipt();
         AeMessage message{destination_, RawFrame(tag, payload)};
-        std::optional<AeMessage> prepared;
-        return SendNow(message, prepared);
+        return SendNow(message);
       });
   auto writable = binding_.resource->CanQueueRaw(
       *raw_flow_, send_policy_.max_packet_bytes + 128u);
@@ -357,41 +376,7 @@ P2pStream::StreamUpdateEvent const& P2pStream::stream_update_event() {
 }
 
 StreamInfo P2pStream::stream_info() const {
-#if AE_SUPPORT_P2P
-  auto payload_limit = send_policy_.max_packet_bytes;
-#if AE_SUPPORT_RAW_BALANCER
-  if (binding_.resource) {
-    payload_limit -= kRawHeaderBytes;
-  }
-#endif
-  auto client = client_.Lock();
-  if (client) {
-    if (auto* peer = client->peer_transport();
-        peer &&
-        peer->BestPath(destination_, route_policy_.lan, route_policy_.direct_ip,
-                       route_policy_.hole_punching)) {
-      return {std::min<std::uint32_t>(1000, payload_limit), payload_limit,
-              false, LinkState::kLinked, HasCredit(*client)};
-    }
-  }
-#endif
-  if (message_send_stream_) {
-    auto info = message_send_stream_->stream_info();
-    info.max_element_size = std::min<std::size_t>(
-        info.max_element_size, send_policy_.max_packet_bytes);
-#if AE_SUPPORT_RAW_BALANCER
-    if (binding_.resource) {
-      info.max_element_size -=
-          std::min<std::size_t>(info.max_element_size, kRawHeaderBytes);
-    }
-#endif
-    info.rec_element_size =
-        std::min<std::size_t>(info.rec_element_size, info.max_element_size);
-    auto client = client_.Lock();
-    info.is_writable = info.is_writable && client && HasCredit(*client);
-    return info;
-  }
-  return {};
+  return InspectSendPathTransport().aggregated;
 }
 
 P2pStream::OutDataEvent const& P2pStream::out_data_event() {
@@ -429,19 +414,9 @@ void P2pStream::ConnectReceive() {
 }
 
 void P2pStream::ConnectSend() {
-  if (!route_policy_.cloud || connecting_cloud_) {
+  if (!route_policy_.cloud || connecting_cloud_ || message_send_stream_) {
     return;
   }
-#if AE_SUPPORT_P2P
-  auto owner = client_.Lock();
-  auto* peer = owner ? owner->peer_transport() : nullptr;
-  if (!route_policy_.keep_backup_channels && peer &&
-      peer->BestPath(destination_, route_policy_.lan, route_policy_.direct_ip,
-                     route_policy_.hole_punching)) {
-    buffer_write_.buffer_off();
-    return;
-  }
-#endif
   connecting_cloud_ = true;
   auto client_ptr = client_.Lock();
   assert(client_ptr);
@@ -468,19 +443,28 @@ void P2pStream::ConnectSend() {
           message_send_stream_ =
               std::make_unique<p2p_stream_internal::MessageSendStream>(
                   ae_context_, *dest_cloud_conn_, send_request_policy_);
-          message_send_stream_->stream_update_event().Subscribe(
-              MethodPtr<&StreamUpdateEvent::Emit>{&stream_update_event_});
+          relay_update_sub_ =
+              message_send_stream_->stream_update_event().Subscribe(
+                  MethodPtr<&StreamUpdateEvent::Emit>{&stream_update_event_});
           AETHER_TELED_DEBUG("Send connected");
           buffer_write_.buffer_off();
           stream_update_event_.Emit();
         } else {
           AETHER_TELED_ERROR("Send connection failed ");
 #if AE_SUPPORT_P2P
-          auto* peer = client_ptr->peer_transport();
-          if (peer && peer->BestPath(destination_, route_policy_.lan,
-                                     route_policy_.direct_ip,
-                                     route_policy_.hole_punching)) {
-            buffer_write_.buffer_off();
+          if (handover_ && client_ptr->peer_transport()) {
+            // Discovery and relay lookup proceed independently. Leave initial
+            // writes buffered if neither route has become available yet.
+            if (DirectPath(*client_ptr)) {
+              buffer_write_.buffer_off();
+            }
+            ae_context_.scheduler().DelayedTask(
+                cloud_retry_sub_,
+                [this] {
+                  cloud_retry_sub_.Reset();
+                  UpdatePeerRoute();
+                },
+                std::chrono::seconds{1});
             return;
           }
 #endif
@@ -488,6 +472,99 @@ void P2pStream::ConnectSend() {
           buffer_write_.buffer_on();
         }
       });
+}
+
+bool P2pStream::RelayUsable() const {
+  return message_send_stream_ &&
+         message_send_stream_->stream_info().link_state == LinkState::kLinked &&
+         (transport_mode_ == TransportMode::kAny ||
+          message_send_stream_->only_udp());
+}
+
+#if AE_SUPPORT_P2P
+std::optional<PeerPath> P2pStream::DirectPath(Client& client) const {
+  if (route_policy_.lan || route_policy_.direct_ip ||
+      route_policy_.hole_punching) {
+    if (auto* peer = client.peer_transport()) {
+      auto path =
+          peer->BestPath(destination_, route_policy_.lan,
+                         route_policy_.direct_ip, route_policy_.hole_punching);
+      if (path && (transport_mode_ == TransportMode::kAny ||
+                   path->protocol == Protocol::kUdp)) {
+        return path;
+      }
+    }
+  }
+  return {};
+}
+
+void P2pStream::UpdatePeerRoute() {
+  auto client = client_.Lock();
+  if (!client) {
+    return;
+  }
+  auto path = DirectPath(*client);
+  if (handover_) {
+    handover_->Select(path ? path->session : Uid{});
+  }
+  if (path) {
+    buffer_write_.buffer_off();
+  }
+  if (!route_policy_.keep_backup_channels && path && handover_ &&
+      handover_->Confirmed(path->session)) {
+    PruneFinishedRelayWrites();
+    if (pending_relay_writes_.empty()) {
+      cloud_retry_sub_.Reset();
+      get_client_cloud_sub_.Reset();
+      relay_update_sub_.Reset();
+      message_send_stream_.reset();
+      dest_cloud_conn_.reset();
+      connecting_cloud_ = false;
+    }
+  } else if (!cloud_retry_sub_) {
+    ConnectSend();
+  }
+  stream_update_event_.Emit();
+}
+
+void P2pStream::PruneFinishedRelayWrites() {
+  // A failed/replaced lower transport may destroy its action before emitting
+  // a terminal status. Never dereference an action across that transition.
+  pending_relay_writes_.remove_if([this](auto const& write) {
+    return !ae_context_.event_system().IsRegistered(write.finished_event);
+  });
+}
+
+bool P2pStream::RelayCopyAvailable() {
+  constexpr std::size_t kMaxPendingRelayCopies = 3;
+  if (pending_relay_writes_.size() >= kMaxPendingRelayCopies) {
+    PruneFinishedRelayWrites();
+  }
+  return pending_relay_writes_.size() < kMaxPendingRelayCopies;
+}
+#endif
+
+WriteAction* P2pStream::SendRelay(AeMessage const& frame,
+                                  [[maybe_unused]] bool mirror) {
+  auto& action = message_send_stream_->SendMessage(frame);
+#if AE_SUPPORT_P2P
+  if (handover_ && (mirror || !route_policy_.keep_backup_channels) &&
+      !action.is_finished()) {
+    auto slot = pending_relay_writes_.emplace(pending_relay_writes_.end());
+    auto registration = action.finished_event().Subscribe([this, slot] {
+      pending_relay_writes_.erase(slot);
+      if (!route_policy_.keep_backup_channels &&
+          pending_relay_writes_.empty()) {
+        // The finishing write can be owned by the cloud connection itself.
+        ae_context_.scheduler().TaskIfAbsent(release_relay_,
+                                             [this] { UpdatePeerRoute(); });
+      }
+    });
+    slot->finished_event = registration.key;
+    slot->completion = registration;
+  }
+#endif
+  return &action;
 }
 
 std::unique_ptr<CloudServerConnections> P2pStream::MakeDestinationCloudConn(
@@ -506,18 +583,18 @@ WriteAction* P2pStream::OnWrite(AeMessage&& message) {
   WriteAction* action{};
   if (queue.CanEnqueue(send_policy_.priority, message.data.size() + 128)) {
     auto bytes = message.data.size() + 128;
-    auto dispatch = [this, message = std::move(message),
-                     prepared = std::optional<AeMessage>{}]() mutable {
-      return SendNow(message, prepared);
+    auto dispatch = [this, message = std::move(message)] {
+      return SendNow(message);
     };
-    static bool const parallel_cloud_udp = udp_send_experiment::ActiveLimit() > 1;
+    static bool const parallel_cloud_udp =
+        udp_send_experiment::ActiveLimit() > 1;
     if (parallel_cloud_udp) {
-      action = queue.Enqueue(this, send_policy_.priority, bytes,
-                             std::move(dispatch), [this] {
-        auto path = InspectSendPathTransport();
-        return path.linked_udp_endpoint && !path.linked_tcp_endpoint &&
-               !path.direct_udp_endpoint;
-      });
+      action = queue.Enqueue(
+          this, send_policy_.priority, bytes, std::move(dispatch), [this] {
+            auto path = InspectSendPathTransport();
+            return path.linked_udp_endpoint && !path.linked_tcp_endpoint &&
+                   !path.direct_udp_endpoint;
+          });
     } else {
       action = queue.Enqueue(this, send_policy_.priority, bytes,
                              std::move(dispatch));
@@ -532,64 +609,111 @@ WriteAction* P2pStream::OnWrite(AeMessage&& message) {
   return action;
 }
 
-WriteAction* P2pStream::SendNow(AeMessage const& message,
-                                std::optional<AeMessage>& prepared) {
+WriteAction* P2pStream::SendNow(AeMessage const& message) {
   auto client = client_.Lock();
   if (!client) {
     return nullptr;
   }
-  // A previous blocked attempt handed off no bytes. Allocate a fresh delivery
-  // number only after selecting a writable route, preserving the dedup window.
-  prepared.reset();
-  auto frame = [&]() -> AeMessage& {
+  std::optional<AeMessage> prepared;
+  std::uint64_t number{};
+  auto& manager = client->message_stream_manager();
+  auto stream = handle_ ? handle_.stream_id() : 0;
+  auto frame = [&]() -> AeMessage const& {
     if (!prepared) {
       prepared.emplace(AeMessage{
-          destination_, client->message_stream_manager().Frame(
-                            handle_ ? handle_.stream_id() : 0, message.data,
-                            handle_ ? handle_.service() : PeerService{})});
+          destination_,
+          manager.Frame(stream, message.data,
+                        handle_ ? handle_.service() : PeerService{}, &number)});
     }
     return *prepared;
   };
-  auto record_sent = [&](PeerRoute route) {
-    client->message_stream_manager().RecordSent(
-        destination_, handle_ ? handle_.stream_id() : 0, route,
-        message.data.size());
+  WriteAction* relay_action{};
+  bool relay_too_small{};
+  auto submit_relay = [&](bool mirror) {
+    if (relay_action || !RelayUsable()) {
+      return;
+    }
+    auto info = message_send_stream_->stream_info();
+    relay_too_small = message.data.size() > info.max_element_size;
+    if (info.is_writable && !relay_too_small &&
+        (transport_mode_ == TransportMode::kAny || message_send_stream_->all_writable())) {
+      manager.RecordSent(destination_, stream, PeerRoute::kCloud,
+                         message.data.size());
+      relay_action = SendRelay(frame(), mirror);
+    }
   };
 #if AE_SUPPORT_P2P
-  if (auto* peer = client->peer_transport()) {
-    if (auto path = peer->BestPath(destination_, route_policy_.lan,
-                                   route_policy_.direct_ip,
-                                   route_policy_.hole_punching);
-        path && message.data.size() < 57000) {
-      auto* action = peer_writes_.Create(ae_context_, true);
-      if (!action) {
-        return nullptr;
+  PeerWriteAction* direct_action{};
+  auto path = DirectPath(*client);
+  bool confirmed = false;
+  if (handover_) {
+    handover_->Select(path ? path->session : Uid{});
+    confirmed = path && handover_->Confirmed(path->session);
+    // A relay copy can finish asynchronously after direct writes move on.
+    // Keep a stalled relay bounded independently of the client priority queue.
+    if (!confirmed && (!path || RelayCopyAvailable())) {
+      submit_relay(path.has_value());
+    }
+  }
+  PeerSendResult failure = PeerSendResult::kBlocked;
+  if (path && message.data.size() > MaxDirectPeerPayload() &&
+      frame().data.size() > kPeerWireBudget) {
+    failure = PeerSendResult::kTooLarge;
+  } else if (path && peer_writes_.available()) {
+    // Reserve a local completion before submitting bytes. A retry after a
+    // successful handoff must never assign a second delivery number.
+    auto* action = peer_writes_.Create(ae_context_, true);
+    auto* peer = client->peer_transport();
+    if (action && peer &&
+        peer->Send(destination_, frame().data, route_policy_.lan,
+                   route_policy_.direct_ip, nullptr,
+                   route_policy_.hole_punching, &*path,
+                   transport_mode_ == TransportMode::kUdpOnly, &failure)) {
+      direct_action = action;
+      manager.RecordSent(destination_, stream, path->route,
+                         message.data.size());
+      if (!handover_) {
+        return direct_action;
       }
-      auto selected_route = path->route;
-      if (peer->Send(destination_, frame().data, route_policy_.lan,
-                     route_policy_.direct_ip, &selected_route,
-                     route_policy_.hole_punching)) {
-        record_sent(selected_route);
-        return action;
+      // Send may have used another authenticated path following local socket
+      // pressure. Evidence for the originally selected path does not transfer.
+      handover_->Select(path->session);
+      if (handover_->Confirmed(path->session)) {
+        return direct_action;
       }
-      if (auto* current = client->peer_transport();
-          current && current->BestPath(destination_, route_policy_.lan,
-                                       route_policy_.direct_ip,
-                                       route_policy_.hole_punching)) {
-        return nullptr;  // Socket backpressure retains the direct route.
+      manager.RequestDirectReceipt(*handover_, *path, number);
+      if (!message_send_stream_ && !cloud_retry_sub_) {
+        ConnectSend();
       }
     }
   }
+  if (!direct_action && confirmed && failure == PeerSendResult::kBlocked) {
+    auto current = DirectPath(*client);
+    if (current && handover_->Confirmed(current->session)) {
+      return nullptr;  // Preserve normal socket backpressure on a healthy path.
+    }
+  }
+  if (direct_action) {
+    if (!relay_action && RelayCopyAvailable()) {
+      submit_relay(true);
+    }
+    return direct_action;
+  }
+  if (failure == PeerSendResult::kTooLarge && !RelayUsable()) {
+    // A permanent record-size rejection cannot clear on the next socket tick.
+    relay_too_small = true;
+  }
 #endif
-  if (!message_send_stream_) {
-    return nullptr;
+  // Direct backpressure, a hard failure, or a different path selected during
+  // the send can require a relay fallback even after an earlier cutover.
+  submit_relay(false);
+  if (relay_too_small && !relay_action) {
+    if (!failed_write_ || failed_write_->is_finished()) {
+      failed_write_.emplace(ae_context_);
+    }
+    return &*failed_write_;
   }
-  auto info = message_send_stream_->stream_info();
-  if (info.link_state != LinkState::kLinked || !info.is_writable) {
-    return nullptr;
-  }
-  record_sent(PeerRoute::kCloud);
-  return &message_send_stream_->Write(std::move(frame()));
+  return relay_action;
 }
 
 std::array<TransportStatistics, kPeerRouteCount> P2pStream::statistics() const {
@@ -652,41 +776,58 @@ std::array<TransportStatistics, kPeerRouteCount> P2pStream::statistics() const {
 
 P2pStream::SendPathTransportView P2pStream::InspectSendPathTransport() const {
   SendPathTransportView view;
-  view.aggregated = stream_info();
-#if AE_SUPPORT_P2P
   auto client = client_.Lock();
-  if (client) {
-    if (auto* peer = client->peer_transport();
-        peer &&
-        peer->BestPath(destination_, route_policy_.lan, route_policy_.direct_ip,
-                       route_policy_.hole_punching)) {
-      view.linked_udp_endpoint = true;
-      view.direct_udp_endpoint = true;
-      return view;
+  if (!client) {
+    return view;
+  }
+  auto& info = view.aggregated;
+  if (message_send_stream_) {
+    info = message_send_stream_->stream_info();
+    view.relay_udp_endpoint = message_send_stream_->udp_endpoint();
+    view.relay_tcp_endpoint = message_send_stream_->tcp_endpoint();
+    view.relay_for_payload = RelayUsable();
+    if (transport_mode_ == TransportMode::kUdpOnly) {
+      info.is_writable &= message_send_stream_->all_writable();
+    }
+    if (!view.relay_for_payload && info.link_state == LinkState::kLinked) {
+      info.link_state = LinkState::kLinkError;
+      info.is_writable = false;
     }
   }
-#endif
-  if (dest_cloud_conn_) {
-    dest_cloud_conn_->ForServers(
-        [&](auto* sc) {
-          auto* con = sc->client_connection();
-          if (con == nullptr ||
-              con->stream_info().link_state != LinkState::kLinked) {
-            return;
-          }
-          auto channel = con->server_connection().current_channel();
-          if (channel == nullptr) {
-            return;
-          }
-          auto endpoint = channel->endpoint();
-          if (!endpoint) {
-            return;
-          }
-          view.linked_udp_endpoint |= endpoint->protocol == Protocol::kUdp;
-          view.linked_tcp_endpoint |= endpoint->protocol == Protocol::kTcp;
-        },
-        send_request_policy_);
+#if AE_SUPPORT_P2P
+  if (auto path = DirectPath(*client)) {
+    view.direct_udp_endpoint = path->protocol == Protocol::kUdp;
+    view.direct_tcp_endpoint = path->protocol == Protocol::kTcp;
+    view.direct_confirmed = handover_ && handover_->Confirmed(path->session);
+    view.relay_for_payload &= !view.direct_confirmed;
+    auto payload_limit = std::min<std::size_t>(send_policy_.max_packet_bytes,
+                                               MaxDirectPeerPayload());
+    if (view.relay_for_payload && info.is_writable) {
+      payload_limit = std::min(payload_limit, info.max_element_size);
+    }
+    info = {std::min<std::size_t>(1000, payload_limit), payload_limit,
+            view.direct_tcp_endpoint &&
+                (!view.relay_for_payload || info.is_reliable),
+            LinkState::kLinked, true};
   }
+#endif
+  view.linked_udp_endpoint =
+      view.direct_udp_endpoint ||
+      (view.relay_for_payload && view.relay_udp_endpoint);
+  view.linked_tcp_endpoint =
+      view.direct_tcp_endpoint ||
+      (view.relay_for_payload && view.relay_tcp_endpoint);
+  info.max_element_size = std::min<std::size_t>(info.max_element_size,
+                                                send_policy_.max_packet_bytes);
+#if AE_SUPPORT_RAW_BALANCER
+  if (binding_.resource) {
+    info.max_element_size -=
+        std::min<std::size_t>(info.max_element_size, kRawHeaderBytes);
+  }
+#endif
+  info.rec_element_size =
+      std::min(info.rec_element_size, info.max_element_size);
+  info.is_writable = info.is_writable && HasCredit(*client);
   return view;
 }
 #if AE_SUPPORT_RAW_BALANCER

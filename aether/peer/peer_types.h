@@ -24,6 +24,10 @@ using ServiceId = Uid;
 
 enum class PeerRoute : std::uint8_t { kCloud, kDirectIp, kLan, kHolePunch };
 inline constexpr std::size_t kPeerRouteCount = 4;
+constexpr std::uint8_t PeerRouteMask(bool lan, bool direct_ip, bool punch) {
+  return static_cast<std::uint8_t>((lan ? 1 : 0) | (direct_ip ? 2 : 0) |
+                                   (punch ? 4 : 0));
+}
 enum class PunchLane : std::uint8_t { kStandard, kFirst, kSecond };
 
 struct RendezvousSettings {
@@ -108,6 +112,19 @@ struct PeerPath {
   bool connected{};
   ReceivePresenceState receive_presence;
   TransportStatistics statistics;
+  Protocol protocol{Protocol::kUdp};
+  std::uint16_t local_port{};
+  std::uint32_t local_interface_index{};
+  bool interface_pinned{};
+  std::uint32_t advertised_remote_interface_index{};
+};
+
+struct PeerListenEndpoint {
+  AddressPort endpoint;
+  std::uint32_t interface_index{};
+  bool udp_interface_pinned{};
+  bool tcp_listener{};
+  bool tcp_interface_pinned{};
 };
 
 struct PeerInfo {
@@ -119,6 +136,9 @@ struct PeerCandidate {
   Uid token{};
   AddressPort endpoint{};
   std::vector<PeerService> services;
+  // Seen in a LAN advertisement from this address and runtime instance.
+  bool tcp_listener{};
+  std::uint32_t advertised_interface_index{};
 };
 }  // namespace ae
 #endif

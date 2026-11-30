@@ -47,12 +47,29 @@ static constexpr auto kBufferCapacity = AE_SERVER_CONNECTION_BUFFER_CAPACITY;
 std::size_t AuthorizedApiCallSize(std::size_t authorized_payload_size,
                                 std::size_t encrypt_overhead) noexcept;
 
+class RegisteredServerUdpProbe final : public ServerUdpProbe {
+ public:
+  RegisteredServerUdpProbe(ProtocolContext& context, LoginApi& login,
+                           ClientApiUnsafe& client_api, Uid alias);
+  DataBuffer Request(Stage stage) override;
+  bool Response(Stage stage, DataBuffer const& packet) override;
+  DataBuffer Rebind() override;
+
+ private:
+  ProtocolContext* context_;
+  LoginApi* login_;
+  ClientApiUnsafe* client_api_;
+  Uid alias_;
+  std::uint64_t challenge_{};
+};
+
 class BufferedServerConnection : public ByteIStream {
  public:
   using Buffer = BufferWrite<DataBuffer, kBufferCapacity>;
 
   BufferedServerConnection(AeContext const& ae_context,
-                           Ptr<Server> const& server);
+                           Ptr<Server> const& server,
+                           ServerUdpProbe* probe = nullptr);
 
   WriteAction& Write(DataBuffer&& in_data) override;
   StreamUpdateEvent const& stream_update_event() override;
@@ -100,8 +117,8 @@ class ClientServerConnection {
   ProtocolContext protocol_context_;
   ClientApiUnsafe client_api_unsafe_;
   LoginApi login_api_;
-
-  client_server_connection_internal ::BufferedServerConnection
+  client_server_connection_internal::RegisteredServerUdpProbe udp_probe_;
+  client_server_connection_internal::BufferedServerConnection
       server_connection_;
 };
 }  // namespace ae

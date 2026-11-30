@@ -174,6 +174,10 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
   void Update() {
     auto now = Clock::now();
     auto sockets = transport.punch_sockets();
+    std::erase_if(sockets, [&](auto const& socket) {
+      return !PeerAddressesCompatible(socket.local.address,
+                                      settings.rendezvous->endpoint.address);
+    });
     std::erase_if(registrations, [&](auto const& item) {
       return std::none_of(
           sockets.begin(), sockets.end(),

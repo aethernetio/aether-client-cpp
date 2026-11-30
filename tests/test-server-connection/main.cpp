@@ -22,6 +22,7 @@ void setUp() {}
 void tearDown() {}
 
 extern int run_test_server_connection_recovery();
+extern int test_cloud_channel_race();
 extern int run_test_cloud_quarantine_loop();
 extern int run_test_cloud_persistence();
 extern int test_authorized_api_call_size();
@@ -32,6 +33,7 @@ extern int run_test_registration_root_server_select();
 int main() {
   int res = 0;
   res += run_test_server_connection_recovery();
+  res += test_cloud_channel_race();
   res += run_test_cloud_quarantine_loop();
   res += run_test_cloud_persistence();
   res += test_authorized_api_call_size();

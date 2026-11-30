@@ -1,10 +1,9 @@
 # Native peer transport
 
 `Client::ConfigurePeer()` enables LAN discovery and authenticated direct IPv4
-UDP. Existing `P2pStream`, `P2pSafeStream` and `P2pAdaptiveDatagramStream` use the
-transport through `P2pStream`; their acknowledgement, ordering, retry and delivery
-semantics remain in those existing classes. The transport does not implement a
-second reliable messaging protocol. Server code and database schemas are unchanged.
+connections. Explicit endpoints race UDP and TCP when both are compiled. LAN
+peers advertise which sockets they have opened. `P2pStream`, `P2pSafeStream`
+and `P2pAdaptiveDatagramStream` share the native peer transport.
 
 ## Configuration and use
 
@@ -85,13 +84,12 @@ peer clock offset still construct `P2pAdaptiveDatagramStream` directly. Both
 endpoints must agree on logical stream IDs and delivery protocol; sending
 targets may differ between directions.
 
-`AE_SUPPORT_P2P=0` excludes native direct transport; `AE_SUPPORT_LAN=0` keeps
-explicit direct-IP support but excludes multicast discovery. Configure these in
-the normal CMake `USER_CONFIG` header. `AE_LAN_DISCOVERY_PORT` and
-`AE_LAN_LISTEN_PORT` change defaults. Native support requires IPv4, UDP and a
-complete existing Sodium or Hydrogen crypto configuration. It is enabled by
-default on Windows, Linux and macOS, and disabled on other targets. This change
-does not provide native peer sockets for ESP-IDF or browsers.
+Native peer sessions require IPv4 UDP and a configured Sodium or Hydrogen
+crypto profile on Windows, Linux (including Android), or macOS. Direct TCP
+also requires `AE_SUPPORT_TCP`. Use the CMake `USER_CONFIG` header to configure
+`AE_SUPPORT_P2P`, `AE_SUPPORT_LAN`, `AE_SUPPORT_DIRECT_IP`, and
+`AE_SUPPORT_HOLE_PUNCH`. `AE_LAN_DISCOVERY_PORT` and `AE_LAN_LISTEN_PORT`
+set the default ports.
 
 ## Discovery, routes and recovery
 
@@ -109,15 +107,65 @@ probes. `changed_event()` announces discovery, authentication, health and probe
 updates. Candidate advertisements expire after eight seconds; the runtime registry
 also retains a bounded history of disconnected authenticated paths for statistics.
 
-Each candidate endpoint and each configured direct endpoint is attempted from
-all local IPv4 interfaces. Endpoint pairs have independent sessions and health.
-Routing priority is LAN, explicit direct IP, then the existing server transport.
-Discovery and connection attempts run alongside server delivery: the first message
-does not wait for LAN discovery. Once an authenticated direct route is available,
-normal application payloads use that route exclusively. A message already handed
-to a server is not recalled. A common delivery envelope and receive window prevent
-duplicate delivery across route transitions. There is no unconditional duplicate
-send of every payload through all transports.
+Each explicit endpoint and observed LAN endpoint is tried from every
+compatible (IPv4 address, interface index) pair. Loopback uses a loopback
+source. TCP and UDP use the same numeric listen port on a given interface.
+When two interfaces have the same address, the first uses the configured port
+and the additional listener advertises a distinct port. Legacy peers still
+receive the original discovery advertisement (method 3). The supplementary
+advertisement (method 10) includes the remote interface index and whether a
+TCP listener opened there. Both announcements contain the same runtime nonce.
+TCP echoes the LAN nonce in its first frame (method 11). The signed handshake
+transcript binds the TCP carrier and discovery scope. It uses the same identity
+certificate, expected UID when specified, encryption and bidirectional key
+confirmation as UDP. TCP wraps each peer record with the SDK's `PacketSize`
+prefix and accepts split or coalesced frames up to 1400 bytes.
+
+`listen_interfaces()` reports bound endpoints, OS interface indices and
+whether the kernel accepted the interface selector for each carrier.
+`PeerPath::local_interface_index` and `interface_pinned` identify the
+selected local interface and pin status on an authenticated session.
+`advertised_remote_interface_index` records a LAN peer's claim and stays zero
+for explicit endpoints and rendezvous. Multicast joins and announcements use
+the OS interface index.
+
+Windows selects IPv4 unicast egress with `IP_UNICAST_IF`. Apple uses
+`IP_BOUND_IF`. Linux and Android try `SO_BINDTODEVICE` on the new socket.
+Their unconnected UDP sockets can also use `IP_UNICAST_IF`. A unique local
+address retains its explicit source bind when the OS rejects an interface
+selector, and reports `interface_pinned=false`. An overlapping address requires
+a successful selector for that carrier. The next interface scan retries failed
+listeners. These operations run with the caller's existing privileges.
+[Windows socket options](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) ·
+[Apple interface binding](https://github.com/apple-oss-distributions/mDNSResponder/blob/main/mDNSPosix/mDNSPosix.c) ·
+[Linux socket device binding](https://github.com/torvalds/linux/blob/master/net/core/sock.c) ·
+[Linux TCP route selection](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_ipv4.c).
+
+Every path has an independent session, local/remote address and port, protocol
+and health record in `PeerRegistry`. The first authenticated, usable carrier
+can deliver. Once UDP has returned a valid probe it takes precedence within a
+stream's allowed route set. With scheduled probes compiled out, both sides'
+handshake confirmations provide the initial proof. UDP-only sends select a UDP
+carrier. Among candidates with the same protocol, priority is LAN, explicit
+direct IP, then rendezvous.
+
+A stream permitting relay and direct transport starts relay lookup and direct
+discovery concurrently. When the relay is writable and the frame fits, it
+submits the relay copy first, then the direct copy with the same delivery ID.
+A saturated relay mirror (three pending writes per stream), unavailable relay,
+or oversized relay frame allows the direct write to proceed. The common receive
+window delivers each ID once. The sender moves payload traffic to direct after
+three distinct data receipts for its current authenticated direct session. It
+ignores duplicate receipts, late receipts for replaced samples and receipts
+from earlier sessions. Legacy peers can read the data frame and continue to
+receive mirrored delivery while the relay is writable.
+
+A change or hard failure of the direct path re-enables relay delivery and starts
+proof for the new session. Temporary send backpressure on a confirmed direct
+path waits for direct capacity. With `keep_backup_channels=true` the destination
+relay stays connected and idle after promotion. With it disabled the stream
+lets outstanding relay writes finish and releases that destination connection.
+The client's own cloud listener and control connection have independent lifetimes.
 
 Within a route class, measured RTT selects the path initially. After eight probe
 outcomes the score is `RTT / max(0.05, 1 - recent loss)`, using the last 16 outcomes.
@@ -130,24 +178,27 @@ probes; raw datagrams already accepted by the OS may be lost. Existing reliable
 streams perform their own retransmission and can continue over the next route.
 No successful OS send is presented as an end-to-end delivery acknowledgement.
 
-Direct addresses are retried every two seconds and interfaces are rescanned every
-ten seconds. Interface removal retires its paths; interface arrival binds a new
-socket and rejoins multicast. Handshake flights retry every 250 ms, with a
-five-second attempt lifetime. Paths, candidates and history have bounded capacity.
-For a saved direct endpoint, configure a stable listening port at the remote
-client or update the endpoint when it changes. An OS-selected port changes after
-restart; LAN discovery can learn that new port. There are at most 64 concurrent
-direct paths, 128 discovery candidates and 128 historical authenticated paths.
+Configured endpoints and endpoints passed to `PeerTransport::Connect` are
+retried every two seconds. Interfaces are rescanned every ten seconds. Interface
+removal retires its paths. Newly available addresses get bound listeners and UDP
+multicast membership. A round admits up to 24 pending outgoing handshakes and
+rotates through remaining address pairs as capacity becomes available. The peer
+transport caps active paths at 64, LAN candidates at 128, and archived paths at
+128. UDP handshake flights retry every 250 ms for up to five seconds. TCP
+preserves its record order and drains a partially written frame before the next.
+Configure a stable port for saved direct endpoints. LAN announcements carry the
+current port when the OS assigns it.
 
-`keep_backup_channels=true` retains alternative direct paths and the destination
-cloud connection. With it disabled, a stream releases its destination cloud
-connection when direct delivery is ready, and only the best measured direct path
-is actively probed after the initial measurement period. A different session used
-by the remote side remains valid while it receives authenticated traffic; unused
-sessions expire normally. This permits asymmetric choices without breaking the
-other side's selected path. Direct backup demand is shared
-by all streams to that peer: any stream requesting backups keeps them alive.
-The client's own cloud listener/control connection is independent of this flag.
+UDP availability on another route can retire the peer's TCP session. Each side
+checks that every active stream allowed to use that TCP route also has an
+allowed UDP route. Both endpoints then send encrypted retirement consent on
+the TCP session. After a 500 ms overlap each endpoint drains its accepted TCP
+frame and sends FIN. A stream restricted to a route served only by TCP can
+keep that session alive. Loss of UDP or a later restriction permits a fresh
+TCP dial. `keep_backup_channels` controls the activity of alternative direct
+paths and the destination cloud connection. It also shares demand among streams
+to the same peer. The configured receive schedule governs detection of silent
+UDP loss when probes are enabled.
 
 UDP hole punching and the AeroAdmin-style dual-socket strategy are described in
 [rendezvous.md](rendezvous.md). Their confirmed paths share this transport and have priority
@@ -213,12 +264,12 @@ fresh per-session key pairs for its static-key inputs, Hydrogen signatures and
 profiles erase ephemeral exchange state after deriving session keys and erase
 session cipher keys at destruction. Existing dependency pins are unchanged.
 
-Record ID 8 carries encrypted session messages: `Confirm` (3), `Data` (4),
-`Ping` (5) and `Pong` (6). Each direction has its own key and sequence. The
+Record ID 8 carries encrypted `Confirm` (3), `Data` (4), `Ping` (5), `Pong`
+(6), and TCP retirement consent (7). Each direction has its own key and sequence. The
 64-record receive window permits out-of-order traffic and rejects replay.
 Authentication failure never advances that window. Logical delivery uses a
-separate 256-message window per sender/runtime epoch across all routes; it does
-not implement delivery confirmation or replace base-stream retries.
+separate 256-message window per sender/runtime epoch across all routes.
+The route manager associates sampled delivery receipts with the exact session.
 
 UIDs, identity signing public keys, certificates and payloads are encrypted on
 native peer links. AppId, service advertisements, IP addresses, timing and lengths
@@ -262,7 +313,8 @@ handoffs at the base stream, and accepted incoming messages after common
 deduplication. Reliable/adaptive protocol data and retransmissions at that base
 layer therefore count as traffic; these are not application transaction counts.
 Wire counters and probe statistics on direct entries describe the shared peer
-paths, including framing, crypto and control traffic but excluding IP/UDP headers.
+paths, including record framing, crypto and control traffic. IP, TCP and UDP
+headers are outside the wire counters.
 They must not be added across sibling streams. Direct RTT measures a peer round
 trip; cloud RTT measures the connected server, not an end-to-end peer round trip.
 Cloud wire/chunk counters by actual server endpoint are exposed separately by

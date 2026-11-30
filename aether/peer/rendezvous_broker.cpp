@@ -5,10 +5,10 @@
 #  include <array>
 #  include <chrono>
 #  include <map>
-#  include <set>
 #  include <stdexcept>
 #  include <tuple>
 #  include "aether/crypto/key_gen.h"
+#  include "aether/peer/peer_path_matrix.h"
 namespace ae {
 namespace rendezvous_broker_internal {
 using Clock = std::chrono::steady_clock;
@@ -46,6 +46,7 @@ struct RendezvousBroker::Impl {
     Uid sender;
     RendezvousConnect value;
     Time seen{Clock::now()};
+    std::array<std::size_t, 3> next_pair{};
   };
   struct Job {
     PunchPlan a, b;
@@ -131,7 +132,7 @@ struct RendezvousBroker::Impl {
     }
     return result;
   }
-  void TryPair(Request const& request) {
+  void TryPair(Request& request) {
     auto const& value = request.value;
     auto peers = std::minmax(request.sender, value.peer);
     auto key = std::tuple{value.app, peers.first, peers.second};
@@ -186,7 +187,6 @@ struct RendezvousBroker::Impl {
           (lane != PunchLane::kStandard && !dual)) {
         continue;
       }
-      unsigned lane_pairs{};
       std::vector<Registration*> firsts, seconds;
       for (auto* reg : a) {
         if (reg->enrollment.socket.lane == lane) {
@@ -201,35 +201,35 @@ struct RendezvousBroker::Impl {
       if (firsts.empty() || seconds.empty()) {
         continue;
       }
-      std::set<std::pair<Uid, Uid>> paired;
-      // Cover each interface before spending the budget on additional cross
-      // combinations from the first interface in the registration map.
-      for (std::size_t shift = 0; shift < seconds.size() && lane_pairs < 10;
-           ++shift) {
-        for (std::size_t i = 0;
-             i < std::max(firsts.size(), seconds.size()) && lane_pairs < 10;
-             ++i) {
-          auto* first = firsts[i % firsts.size()];
-          auto* second = seconds[(i + shift) % seconds.size()];
-          if (!paired
-                   .emplace(first->enrollment.socket.id,
-                            second->enrollment.socket.id)
-                   .second) {
-            continue;
-          }
-          auto token = RandomPeerToken();
-          auto initiator =
-              (request.sender < value.peer) != (lane == PunchLane::kSecond);
-          candidates[index].emplace_back(
-              PunchPair{first->enrollment.socket.id, lane, token,
-                        second->enrollment.socket.local, second->observed,
-                        initiator},
-              PunchPair{second->enrollment.socket.id, lane, token,
-                        first->enrollment.socket.local, first->observed,
-                        !initiator});
-          ++lane_pairs;
-        }
-      }
+      // The on-wire offer stays bounded. An unanswered offer advances the
+      // next one past its last pair instead of retrying the same first ten.
+      peer_path_matrix_internal::VisitBatch(
+          firsts.size(), seconds.size(), request.next_pair[index], 10,
+          [&](std::size_t i, std::size_t j) {
+            auto* first = firsts[i];
+            auto* second = seconds[j];
+            auto can_try = [](Registration const& from,
+                              Registration const& to) {
+              auto const& local = from.enrollment.socket.local.address;
+              return PeerAddressesCompatible(local, to.observed.address) ||
+                     PeerAddressesCompatible(
+                         local, to.enrollment.socket.local.address);
+            };
+            if (!can_try(*first, *second) || !can_try(*second, *first)) {
+              return false;
+            }
+            auto token = RandomPeerToken();
+            auto initiator =
+                (request.sender < value.peer) != (lane == PunchLane::kSecond);
+            candidates[index].emplace_back(
+                PunchPair{first->enrollment.socket.id, lane, token,
+                          second->enrollment.socket.local, second->observed,
+                          initiator},
+                PunchPair{second->enrollment.socket.id, lane, token,
+                          first->enrollment.socket.local, first->observed,
+                          !initiator});
+            return true;
+          });
     }
     // Try every strategy before spending scarce native path slots on additional
     // interface combinations of a single lane.
@@ -276,7 +276,14 @@ void RendezvousBroker::ReceiveSignal(Uid const& sender,
     if (impl_->requests.size() >= 128 && !impl_->requests.contains(key)) {
       return;
     }
-    impl_->requests[key] = {sender, request};
+    auto [it, created] = impl_->requests.try_emplace(key);
+    auto& saved = it->second;
+    if (created || saved.value.instance != request.instance) {
+      saved.next_pair = {};
+    }
+    saved.sender = sender;
+    saved.value = request;
+    saved.seen = Impl::Clock::now();
   } else if (message->method == RendezvousMethod::kReady) {
     Uid attempt;
     if (!PeerDecode(message->body, attempt)) {
@@ -358,7 +365,7 @@ void RendezvousBroker::Update() {
   std::erase_if(impl_->jobs, [&](auto const& item) {
     return now - item.second.created > std::chrono::seconds{9};
   });
-  for (auto const& [key, request] : impl_->requests) {
+  for (auto& [key, request] : impl_->requests) {
     impl_->TryPair(request);
   }
   for (auto& [key, job] : impl_->jobs) {

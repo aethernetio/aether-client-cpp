@@ -12,7 +12,9 @@ enum class PeerMethod : std::uint8_t {
   kFinish = 6,
   kAuthenticate = 7,
   kRecord = 8,
-  kPunch = 9
+  kPunch = 9,
+  kDiscoverInterface = 10,
+  kTcpHello = 11
 };
 struct PeerHeader {
   AE_REFLECT_MEMBERS(magic, app, token, profile)
@@ -38,7 +40,8 @@ enum class PeerSessionMethod : std::uint8_t {
   kConfirm = 3,
   kData = 4,
   kPing = 5,
-  kPong = 6
+  kPong = 6,
+  kPreferUdp = 7
 };
 struct PeerSessionMessage {
   AE_REFLECT_MEMBERS(method, body)
@@ -49,7 +52,8 @@ struct PeerSessionMessage {
 class PeerHandshake {
  public:
   PeerHandshake(PeerIdentity const& identity, Key root, PeerHeader header,
-                bool initiator, std::optional<Uid> expected = {});
+                bool initiator, std::optional<Uid> expected = {},
+                std::optional<Uid> tcp_discovery = {});
   ~PeerHandshake();
   PeerPacket Start();
   std::optional<PeerPacket> Receive(PeerPacket const& packet);
@@ -83,6 +87,7 @@ class PeerHandshake {
   PeerHeader header_;
   bool initiator_;
   std::optional<Uid> expected_;
+  std::optional<Uid> tcp_discovery_;
   std::unique_ptr<PeerKeyExchange> exchange_;
   std::unique_ptr<PeerRecordCipher> cipher_;
   Stage stage_{Stage::kNew};
