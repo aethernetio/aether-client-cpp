@@ -16,7 +16,9 @@
 
 #include "aether/server_connections/client_server_connection.h"
 
+#include <algorithm>
 #include <limits>
+#include <random>
 
 #include "aether/aether.h"
 #include "aether/api_protocol/api_protocol.h"
@@ -136,8 +138,72 @@ class ClientCryptoProvider final : public ICryptoProvider {
   SyncDecryptProvider decryptor_;
 };
 
+RegisteredServerUdpProbe::RegisteredServerUdpProbe(ProtocolContext& context,
+                                                   LoginApi& login,
+                                                   ClientApiUnsafe& client_api,
+                                                   Uid alias)
+    : context_{&context},
+      login_{&login},
+      client_api_{&client_api},
+      alias_{alias} {}
+
+DataBuffer RegisteredServerUdpProbe::Request(Stage stage) {
+  auto call = ApiContext{*login_, *context_};
+  if (stage == Stage::kReachability) {
+    // A one-way UDP route must not steal the server's push destination from
+    // a working TCP socket. This work API does not log in or change it.
+    call->GetTimeUtc();
+  } else {
+    // Positive, representable by both PackedSize and the server's Java long.
+    std::random_device random;
+    auto const upper = std::min<std::uint64_t>(
+        PackedSize::kUpper, std::numeric_limits<std::int64_t>::max());
+    challenge_ = std::uniform_int_distribution<std::uint64_t>{1, upper}(random);
+    call->LoginByAlias(alias_, [this](ApiContext<AuthorizedApi>& auth) {
+      auth->SetSessionId(challenge_);
+    });
+  }
+  return std::move(call).Pack();
+}
+
+bool RegisteredServerUdpProbe::Response(Stage stage, DataBuffer const& packet) {
+  constexpr auto methods = ClientApiUnsafe::ApiList<ClientApiUnsafe>();
+  constexpr auto time_reply = api_class_declate_internal::FindRegByMethod<
+      &ClientApiUnsafe::SendCurrentTimeUtc>(methods);
+  constexpr auto safe_reply = api_class_declate_internal::FindRegByMethod<
+      &ClientApiUnsafe::SendSafeApiData>(methods);
+  if (packet.empty()) {
+    return false;
+  }
+  if (stage == Stage::kReachability) {
+    PacketReader reader{packet};
+    return reader.TryExtract<MessageId>() == time_reply.kMessageId &&
+           reader.TryExtract<std::int64_t>().has_value() && reader.eof();
+  }
+  if (challenge_ == 0 || packet.front() != safe_reply.kMessageId) {
+    return false;
+  }
+  // Observe the authenticated echo only during dispatch from this candidate.
+  // The normal decoder also delivers any application pushes in the packet.
+  bool matched = false;
+  Subscription echo =
+      client_api_->client_api_safe().session_id_event().Subscribe(
+          [&matched, expected = challenge_](std::uint64_t id) {
+            matched |= id == expected;
+          });
+  return ApiParser{*context_, packet}.Parse(*client_api_) && matched;
+}
+
+DataBuffer RegisteredServerUdpProbe::Rebind() {
+  auto call = ApiContext{*login_, *context_};
+  call->LoginByAlias(
+      alias_, [](ApiContext<AuthorizedApi>& auth) { auth->SetSessionId(0); });
+  return std::move(call).Pack();
+}
+
 BufferedServerConnection::BufferedServerConnection(AeContext const& ae_context,
-                                                   Ptr<Server> const& server)
+                                                   Ptr<Server> const& server,
+                                                   ServerUdpProbe* probe)
     : buffer_write{ae_context,
                    [&](DataBuffer&& in_data) -> WriteAction* {
                      if (server_connection.stream_info().is_writable) {
@@ -145,7 +211,7 @@ BufferedServerConnection::BufferedServerConnection(AeContext const& ae_context,
                      }
                      return nullptr;
                    }},
-      server_connection{ae_context, server} {
+      server_connection{ae_context, server, probe} {
   if (server_connection.stream_info().is_writable) {
     buffer_write.buffer_off();
   }
@@ -198,7 +264,9 @@ ClientServerConnection::ClientServerConnection(AeContext const& ae_context,
       client_api_unsafe_{ae_context.event_system(),
                          *crypto_provider_->decryptor()},
       login_api_{*crypto_provider_->encryptor()},
-      server_connection_{ae_context_, server} {
+      udp_probe_{protocol_context_, login_api_, client_api_unsafe_,
+                 ephemeral_uid_},
+      server_connection_{ae_context_, server, &udp_probe_} {
   AETHER_TELED_DEBUG("Client server connection from {}:e-{} to {}", uid_,
                  ephemeral_uid_, server->server_id);
 

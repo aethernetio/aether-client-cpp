@@ -18,7 +18,6 @@
 
 #include <optional>
 #include <utility>
-#include "aether/client_messages/p2p_stream_write_budget.h"
 
 #include "aether/write_action/failed_write_action.h"
 
@@ -39,7 +38,11 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
             std::move(handle),
             std::move(send_policy),
             route_policy,
-            sending},
+            sending,
+#if AE_SUPPORT_RAW_BALANCER
+            {},
+#endif
+            P2pStream::TransportMode::kUdpOnly},
         output{context},
         adaptive{context, config},
         receive{p2p.out_data_event().Subscribe([this](auto const& data) {
@@ -78,12 +81,8 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
   StreamInfo stream_info() const override {
     auto const path = p2p.InspectSendPathTransport();
     auto info = path.aggregated;
-    if (path.direct_udp_endpoint) {
-      info.max_element_size =
-          P2pStreamWritePayloadLimitFromChannelMax(info.max_element_size);
-      info.rec_element_size =
-          P2pStreamWritePayloadLimitFromChannelMax(info.rec_element_size);
-    }
+    // P2pStream has already budgeted either native record or relay framing.
+    // AdaptiveDatagramStream applies its own protocol allowance once.
     if (!IsSupportedSendPath(path)) {
       info.is_writable = false;
       if (info.link_state == LinkState::kLinked) {

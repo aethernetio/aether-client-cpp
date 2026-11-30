@@ -5,7 +5,7 @@ defaults. These are compile-time definitions, not CMake cache booleans:
 
 | Definition | Scope |
 | --- | --- |
-| `AE_SUPPORT_P2P` | Entire native authenticated UDP peer engine |
+| `AE_SUPPORT_P2P` | Native authenticated IPv4 peer engine |
 | `AE_SUPPORT_LAN` | LAN discovery, multicast and discovered peer connections |
 | `AE_SUPPORT_DIRECT_IP` | Configured IP endpoints and unsolicited direct connections |
 | `AE_SUPPORT_HOLE_PUNCH` | Rendezvous client, broker, service, wire helpers and punching setup |
@@ -13,7 +13,8 @@ defaults. These are compile-time definitions, not CMake cache booleans:
 Each child defaults to `AE_SUPPORT_P2P`. That master flag retains its existing
 platform/IPv4/UDP/crypto availability checks. A child explicitly enabled with the
 master disabled is a configuration error. The existing `AE_SUPPORT_TCP`,
-`AE_SUPPORT_UDP`, HTTP and WebSocket flags still control server transports.
+`AE_SUPPORT_UDP`, HTTP and WebSocket flags control server transports.
+`AE_SUPPORT_TCP` also enables native peer TCP on explicit and LAN endpoints.
 The original `P2pStream` cloud messaging API remains available when the *native*
 P2P module is excluded.
 

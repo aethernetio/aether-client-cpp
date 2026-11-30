@@ -22,6 +22,7 @@ list(APPEND aether_srcs
             "peer/peer_message_codec.cpp"
             "peer/peer_protocol.cpp"
             "peer/peer_udp.cpp"
+            "peer/peer_tcp.cpp"
             "peer/peer_transport.cpp"
             "peer/peer_identity.cpp"
             "peer/rendezvous_protocol.cpp"

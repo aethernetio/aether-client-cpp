@@ -17,6 +17,7 @@
 #ifndef AETHER_SERVER_CONNECTIONS_SERVER_CONNECTION_H_
 #define AETHER_SERVER_CONNECTIONS_SERVER_CONNECTION_H_
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,7 +38,20 @@ class Channel;
 
 struct ChannelEntry {
   PtrView<Channel> channel;
+  std::optional<Protocol> protocol;
   bool failed = false;
+};
+
+class ServerUdpProbe {
+ public:
+  enum class Stage { kReachability, kAuthenticated };
+
+  virtual ~ServerUdpProbe() = default;
+  virtual DataBuffer Request(Stage stage) = 0;
+  virtual bool Response(Stage stage, DataBuffer const& packet) = 0;
+  // Log in on the selected route without changing the outstanding UDP
+  // challenge.
+  virtual DataBuffer Rebind() = 0;
 };
 
 class ServerConnection final : public ByteIStream {
@@ -45,7 +59,8 @@ class ServerConnection final : public ByteIStream {
   using ServerErrorEvent = Event<void()>;
   using ChannelChangedEvent = Event<void()>;
 
-  ServerConnection(AeContext const& ae_context, Ptr<Server> const& server);
+  ServerConnection(AeContext const& ae_context, Ptr<Server> const& server,
+                   ServerUdpProbe* udp_probe = nullptr);
 
   WriteAction& Write(DataBuffer&& in_data) override;
   StreamUpdateEvent const& stream_update_event() override;
@@ -64,37 +79,57 @@ class ServerConnection final : public ByteIStream {
  private:
   friend struct ServerConnectionTestAccess;
 
+  struct ChannelSlot {
+    ChannelEntry* entry{};
+    std::optional<ChannelSelectAction> build;
+    std::unique_ptr<ByteIStream> stream;
+    Subscription build_sub;
+    Subscription state_sub;
+    Subscription data_sub;
+
+    void Reset();
+  };
+
   void InitChannels();
-  // return top not failed channel or null if nothing was selected
-  ChannelEntry* TopChannel();
+  ChannelEntry* NextChannel(bool udp);
   void SelectChannel();
   void DeferSelectChannel();
-  void ChannelUpdated(ChannelEntry& new_channel,
-                      std::unique_ptr<ByteIStream>&& stream);
-  void ChannelBuildFailed(ChannelEntry& attempted_channel);
-
+  void Build(ChannelSlot& slot, ChannelEntry& entry);
+  void Activate(ChannelSlot& slot);
+  void StreamUpdated(ChannelSlot& slot);
+  void ChannelFailed(ChannelSlot& slot);
+  void BeginProbe(ServerUdpProbe::Stage stage);
+  void SendProbe();
+  void RetryUdp();
+  void ReleasePrimary();
+  void OnRead(ChannelSlot& slot, DataBuffer const& data);
   void ServerError();
-  void ChannelError();
   void DeferServerError();
-
-  void OnRead(DataBuffer const& data);
 
   AeContext ae_context_;
   PtrView<Server> server_;
-
-  bool full_connected_;
-  ChannelEntry* top_channel_;
-  std::unique_ptr<ByteIStream> stream_;
+  ServerUdpProbe* udp_probe_;
   std::vector<ChannelEntry> channels_;
-  std::optional<ChannelSelectAction> channel_select_action_;
-
-  StreamInfo stream_info_;
+  ChannelSlot primary_;
+  // Allocated only for registered clients allowed to use both UDP and TCP.
+  std::unique_ptr<ChannelSlot> udp_;
+  ChannelSlot* active_{};
+  bool ever_active_{};
+  bool full_connected_{};
+  bool primary_used_{};
+  std::size_t pending_primary_writes_{};
+  MultiSubscription primary_writes_;
+  ServerUdpProbe::Stage probe_stage_{};
+  bool probe_sent_{};
+  Subscription probe_write_sub_;
+  TaskSubscription probe_timeout_;
+  TaskSubscription retry_udp_;
+  std::chrono::seconds retry_delay_{5};
+  StreamInfo stream_info_{};
   OutDataEvent out_data_event_;
   StreamUpdateEvent stream_update_event_;
   ServerErrorEvent server_error_;
   ChannelChangedEvent channel_changed_;
-  Subscription channel_stream_update_sub_;
-  Subscription channel_stream_out_data_sub_;
   TaskSubscription defer_sub_;
   std::map<Endpoint, TransportStatistics> transport_statistics_;
 };

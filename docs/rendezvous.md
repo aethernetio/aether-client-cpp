@@ -79,8 +79,10 @@ buffers, because signaling includes temporary keys.
 
 Rendezvous pairs only fresh registrations with matching AppId/profile and a
 consistent runtime instance on each side. Plans contain observed external and
-reported local endpoints. Candidate construction covers interfaces before
-spending its budget on additional cross-interface combinations.
+reported local endpoints. Each outgoing attempt uses its registered UDP socket. The broker pairs both sides'
+compatible IPv4 addresses in diagonal order so early attempts cover multiple interfaces.
+The observed UDP mapping identifies a UDP endpoint. TCP candidates come from an
+explicit peer address or an actual LAN TCP listener advertisement.
 Enrollment advertises strategy support. A plan waits for at least one confirmed
 socket in every mutually enabled, requested lane on each side. Independently
 arriving registrations therefore cannot accidentally produce a partial plan.
@@ -121,8 +123,8 @@ observation separate. See [client_presence.md](client_presence.md).
 With backups enabled all established alternatives are probed. With backups
 disabled, only the preferred outgoing path is actively maintained; incoming
 probes on a reciprocal session are still answered so the other side can keep
-its independently selected outgoing path. Healthy LAN/direct IP also suppresses
-unnecessary new traversal attempts when backups are disabled.
+its independently selected outgoing path. A working UDP path on LAN or explicit IP can suppress further traversal attempts
+when backups are disabled. A TCP winner leaves UDP traversal eligible.
 
 Confirmed rendezvous registration follows the same user timing for the
 rendezvous UID. Its encrypted challenge echoes RX timing and offline timeout;
@@ -139,8 +141,9 @@ The broker bounds registrations (512 globally, 64 per UID), pending requests and
 jobs (128 each), and candidate pairs (10 per lane, at most 30 per plan). Native
 transport bounds simultaneous hole-punch sessions at 32, preserving room for
 LAN/direct candidates within its overall 64-path capacity. These are resource
-bounds; arbitrary interface/peer counts are not unboundedly expanded.
-Plans interleave the lanes so one strategy cannot consume every remaining slot.
+bounds. Each active request maintains a cursor per lane. If another plan is
+needed, it resumes after the last offered pair and eventually covers all
+compatible pairs of a stable set of registered sockets. Plans interleave lanes.
 Under pressure, an unanswered attempt older than two seconds for another peer
 may be replaced; authenticated paths and fresh attempts are preserved.
 

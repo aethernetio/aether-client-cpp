@@ -77,6 +77,8 @@ void PingCloudServers::ServerPing::Stop() {
   rx_window_sub_.Reset();
   restream_sub_.Reset();
   link_state_sub_.Reset();
+  channel_changed_sub_.Reset();
+  channel_restart_.Reset();
   ping_deferred_sub_.Reset();
   ping_finish_sub_.Reset();
 
@@ -140,6 +142,9 @@ auto PingCloudServers::ServerPing::MakePing() {
       ++ping_epoch_;
       ping_wait_connection_ = cc;
       ping_wait_channel_ = c.get();
+      channel_changed_sub_ =
+          cc->server_connection().channel_changed_event().Subscribe(
+              [this]() { ChannelChanged(); });
       ping_.emplace(ae_context_, *cloud_sc_, timing_conf_.interval,
                     timing_conf_.rx_window, c->ResponseTimeout());
 
@@ -167,6 +172,30 @@ auto PingCloudServers::ServerPing::MakePing() {
       return ex::set_value(std::move(ctx.receiver));
     });
   });
+}
+
+void PingCloudServers::ServerPing::ChannelChanged() {
+  // A Ping belongs to the socket it left on. Its old deadline, delayed Ack,
+  // or queued restream must never affect the newly selected channel.
+  ++ping_epoch_;
+  ping_wait_connection_ = nullptr;
+  ping_wait_channel_ = nullptr;
+  ping_deferred_sub_.Reset();
+  ping_finish_sub_.Reset();
+  restream_sub_.Reset();
+  restream_blocker_.Reset();
+  link_state_sub_.Reset();
+  start_sub_.Reset();
+  channel_restart_ = ae_context_.scheduler().Task([this]() {
+    channel_restart_.Reset();
+    ping_.reset();
+    waiter_.reset();
+    deferred_start_after_ping_ = false;
+    ping_blocker_.Reset();
+    // A soft quarantine is released by a matching Pong on the new channel.
+    Start();
+  });
+  assert(channel_restart_ && "failed to reschedule Ping on the new channel");
 }
 
 void PingCloudServers::ServerPing::Start() {
@@ -349,6 +378,9 @@ void PingCloudServers::ServerPing::HandleLatePingOnScheduler(
 }
 
 void PingCloudServers::ServerPing::OnPingResult(Ping::PingResult const& res) {
+  if (channel_restart_) {
+    return;
+  }
   std::uint32_t const epoch = ping_epoch_;
   PresenceApiTrace("ping_result", cloud_sc_->server_id(), res.index());
 

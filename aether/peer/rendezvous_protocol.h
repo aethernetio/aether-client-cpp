@@ -14,6 +14,8 @@ struct PunchSocket {
   Uid id{};
   PunchLane lane{};
   AddressPort local{};
+  // Runtime diagnostic. The broker identifies this socket by its opaque id.
+  std::uint32_t local_interface_index{};
 };
 struct RendezvousEnrollment {
   AE_REFLECT_MEMBERS(app, instance, profile, socket, standard, dual_socket)

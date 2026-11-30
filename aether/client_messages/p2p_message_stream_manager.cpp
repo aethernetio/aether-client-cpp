@@ -16,6 +16,7 @@
 
 #include "aether/client_messages/p2p_message_stream_manager.h"
 
+#include <algorithm>
 #include <cassert>
 #include <stdexcept>
 #include <utility>
@@ -26,6 +27,7 @@
 
 #include "aether/client_messages/client_messages_tele.h"
 #include "aether/peer/peer_delivery.h"
+#include "aether/peer/peer_serialization.h"
 #include "aether/peer/peer_transport.h"
 #include "aether/peer/rendezvous_client.h"
 
@@ -91,14 +93,31 @@ P2pMessageStreamManager::GetOrCreatePort(Uid const& destination,
 
 void P2pMessageStreamManager::NewMessageReceived(AeMessage const& message,
                                                  PeerRoute route) {
-  AETHER_TELED_DEBUG("New message received {}", message.uid);
+  Deliver(message.uid, message.data, route, nullptr);
+}
+
+void P2pMessageStreamManager::Deliver(Uid const& sender,
+                                      DataBuffer const& frame, PeerRoute route,
+                                      [[maybe_unused]] Uid const* session) {
+  AETHER_TELED_DEBUG("New message received {}", sender);
   PeerDelivery delivery;
-  if (!DecodePeerDelivery(message.data, delivery) ||
-      !receive_window_.Accept(message.uid, delivery)) {
+  if (!DecodePeerDelivery(frame, delivery) || delivery.epoch.empty() ||
+      delivery.number == 0) {
+    return;
+  }
+#if AE_SUPPORT_P2P
+  if (session) {
+    PeerDeliveryId id{delivery.epoch, delivery.number};
+    if (ReceiptHistory(sender, *session).OnData(id)) {
+      SendReceipt(sender, *session, {PeerReceiptMethod::kReceived, id});
+    }
+  }
+#endif
+  if (!receive_window_.Accept(sender, delivery)) {
     return;
   }
   auto [port, is_new] =
-      GetOrCreatePort(message.uid, delivery.stream, delivery.service);
+      GetOrCreatePort(sender, delivery.stream, delivery.service);
   if (port->service() != delivery.service) {
     return;
   }
@@ -113,32 +132,138 @@ void P2pMessageStreamManager::NewMessageReceived(AeMessage const& message,
   }
 
   auto& stat =
-      traffic_[{message.uid, delivery.stream}][static_cast<std::size_t>(route)];
+      traffic_[{sender, delivery.stream}][static_cast<std::size_t>(route)];
   ++stat.received_messages;
   stat.received_bytes += delivery.data.size();
   port->Deliver(delivery.data);
 }
 
 DataBuffer P2pMessageStreamManager::Frame(std::uint32_t stream, DataBuffer data,
-                                          PeerService service) {
+                                          PeerService service,
+                                          std::uint64_t* number) {
+  ++delivery_number_;
+  if (number) {
+    *number = delivery_number_;
+  }
   return EncodePeerDelivery(PeerDelivery{kPeerDeliveryRaw, delivery_epoch_,
-                                        ++delivery_number_, stream,
-                                        std::move(data), service});
+                                         delivery_number_, stream,
+                                         std::move(data), service});
 }
+
+#if AE_SUPPORT_P2P
+std::uint8_t P2pMessageStreamManager::RouteUsers::TcpPolicies() const {
+  std::uint8_t policies{};
+  for (std::size_t i = 1; i < tcp_route_masks.size(); ++i) {
+    if (tcp_route_masks[i] != 0) {
+      policies |= static_cast<std::uint8_t>(1u << i);
+    }
+  }
+  return policies;
+}
+
+std::shared_ptr<PeerRouteHandover> P2pMessageStreamManager::TrackHandover(
+    Uid const& peer, bool lan, bool direct, bool punch, bool udp_only) {
+  std::erase_if(handovers_, [](auto const& it) { return it.second.expired(); });
+  auto& weak = handovers_[{peer, lan, direct, punch, udp_only}];
+  if (auto existing = weak.lock()) {
+    return existing;
+  }
+  auto handover = std::make_shared<PeerRouteHandover>();
+  weak = handover;
+  return handover;
+}
+
+void P2pMessageStreamManager::RequestDirectReceipt(PeerRouteHandover& handover,
+                                                   PeerPath const& path,
+                                                   std::uint64_t number) {
+  PeerDeliveryId id{delivery_epoch_, number};
+  auto retry_after = std::max(
+      std::chrono::microseconds{2'000'000},
+      4 * std::chrono::microseconds{path.statistics.rtt_us.value_or(0)});
+  if (handover.RequestReceipt(path.session, id, PeerRouteHandover::Clock::now(),
+                              retry_after)) {
+    SendReceipt(path.uid, path.session, {PeerReceiptMethod::kRequest, id});
+  }
+}
+
+void P2pMessageStreamManager::SendReceipt(Uid const& peer, Uid const& session,
+                                          PeerDeliveryReceipt const& receipt) {
+  auto client = client_.Lock();
+  if (auto* transport = client ? client->peer_transport() : nullptr) {
+    transport->SendOnPath(peer, session, PeerEncode(receipt));
+  }
+}
+
+PeerReceiptHistory& P2pMessageStreamManager::ReceiptHistory(
+    Uid const& peer, Uid const& session) {
+  auto key = std::pair{peer, session};
+  auto found = ingress_.find(key);
+  if (found == ingress_.end()) {
+    // PeerTransport admits up to 64 simultaneous paths. Bound cold history
+    // across reconnects without retaining a copy of the transport registry.
+    if (ingress_.size() >= 64) {
+      ingress_.erase(std::min_element(
+          ingress_.begin(), ingress_.end(), [](auto const& a, auto const& b) {
+            return a.second.last_used < b.second.last_used;
+          }));
+    }
+    found = ingress_.try_emplace(key).first;
+  }
+  found->second.last_used = ++ingress_clock_;
+  return found->second.receipts;
+}
+
+void P2pMessageStreamManager::ReceiveDirect(Uid const& sender,
+                                            DataBuffer const& frame,
+                                            PeerPath const& path) {
+  auto owner = client_.Lock();
+  if (!owner || !path.authenticated || path.uid != sender ||
+      path.session.empty()) {
+    return;
+  }
+  auto receipt = DecodePeerDeliveryReceipt(frame);
+  if (!receipt) {
+    Deliver(sender, frame, path.route, &path.session);
+    return;
+  }
+  if (receipt->method == PeerReceiptMethod::kRequest) {
+    if (ReceiptHistory(sender, path.session).OnRequest(receipt->id)) {
+      SendReceipt(sender, path.session,
+                  {PeerReceiptMethod::kReceived, receipt->id});
+    }
+    return;
+  }
+  bool changed = false;
+  auto it = handovers_.lower_bound({sender, false, false, false, false});
+  for (; it != handovers_.end() && std::get<0>(it->first) == sender; ++it) {
+    if (auto handover = it->second.lock()) {
+      changed |= handover->Confirm(path.session, receipt->id);
+    }
+  }
+  if (changed) {
+    route_changed_event_.Emit();
+  }
+}
+#endif
 
 void P2pMessageStreamManager::AttachPeer() {
   peer_received_sub_.Reset();
   peer_updates_sub_.Reset();
 #if AE_SUPPORT_P2P
+  ingress_.clear();
+  for (auto const& [key, weak] : handovers_) {
+    if (auto handover = weak.lock()) {
+      handover->Select({});
+    }
+  }
   auto client = client_.Lock();
   if (auto* peer = client->peer_transport()) {
     for (auto const& [uid, users] : route_users_) {
-      peer->SetKeepBackupChannels(uid, users.first != 0);
+      peer->SetKeepBackupChannels(uid, users.with_backup != 0);
+      peer->SetTcpRoutePolicies(uid, users.TcpPolicies());
     }
-    peer_received_sub_ = peer->message_event().Subscribe(
-        [this](Uid const& uid, DataBuffer const& data, PeerRoute route) {
-          NewMessageReceived(AeMessage{uid, data}, route);
-        });
+    peer_received_sub_ = peer->path_message_event().Subscribe(
+        MethodPtr<&P2pMessageStreamManager::ReceiveDirect>{this});
     peer_updates_sub_ = peer->changed_event().Subscribe(
         [this] { route_changed_event_.Emit(); });
   }
@@ -156,16 +281,24 @@ void P2pMessageStreamManager::RecordSent(Uid const& destination,
 
 void P2pMessageStreamManager::RetainPeerRoute(Uid const& destination,
                                               bool keep_backup,
-                                              bool hole_punching) {
+                                              bool hole_punching,
+                                              [[maybe_unused]] bool lan,
+                                              [[maybe_unused]] bool direct_ip,
+                                              [[maybe_unused]] bool udp_only) {
   auto& users = route_users_[destination];
-  ++(keep_backup ? users.first : users.second);
+  ++(keep_backup ? users.with_backup : users.without_backup);
   if (hole_punching) {
     ++hole_users_[destination];
   }
 #if AE_SUPPORT_P2P
+  auto mask = PeerRouteMask(lan, direct_ip, hole_punching);
+  if (!udp_only && mask) {
+    ++users.tcp_route_masks[mask];
+  }
   auto client = client_.Lock();
   if (auto* peer = client->peer_transport()) {
-    peer->SetKeepBackupChannels(destination, users.first != 0);
+    peer->SetKeepBackupChannels(destination, users.with_backup != 0);
+    peer->SetTcpRoutePolicies(destination, users.TcpPolicies());
   }
   if (hole_punching) {
 #  if AE_SUPPORT_P2P && AE_SUPPORT_HOLE_PUNCH
@@ -178,13 +311,16 @@ void P2pMessageStreamManager::RetainPeerRoute(Uid const& destination,
 }
 void P2pMessageStreamManager::ReleasePeerRoute(Uid const& destination,
                                                bool keep_backup,
-                                               bool hole_punching) {
+                                               bool hole_punching,
+                                               [[maybe_unused]] bool lan,
+                                               [[maybe_unused]] bool direct_ip,
+                                               [[maybe_unused]] bool udp_only) {
   auto found = route_users_.find(destination);
   if (found == route_users_.end()) {
     return;
   }
   auto& users = found->second;
-  auto& count = keep_backup ? users.first : users.second;
+  auto& count = keep_backup ? users.with_backup : users.without_backup;
   assert(count != 0);
   --count;
   if (hole_punching) {
@@ -203,13 +339,20 @@ void P2pMessageStreamManager::ReleasePeerRoute(Uid const& destination,
     }
   }
 #if AE_SUPPORT_P2P
+  auto mask = PeerRouteMask(lan, direct_ip, hole_punching);
+  if (!udp_only && mask) {
+    auto& demand = users.tcp_route_masks[mask];
+    assert(demand != 0 && "Releasing an unretained TCP route policy");
+    --demand;
+  }
   auto client = client_.Lock();
   if (auto* peer = client->peer_transport()) {
-    peer->SetKeepBackupChannels(destination,
-                                users.first != 0 || users.second == 0);
+    peer->SetKeepBackupChannels(
+        destination, users.with_backup != 0 || users.without_backup == 0);
+    peer->SetTcpRoutePolicies(destination, users.TcpPolicies());
   }
 #endif
-  if (users.first == 0 && users.second == 0) {
+  if (users.with_backup == 0 && users.without_backup == 0) {
     route_users_.erase(found);
   }
 }

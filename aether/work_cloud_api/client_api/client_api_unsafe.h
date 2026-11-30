@@ -68,20 +68,13 @@ class ClientApiUnsafe : public DeclareApi<ClientApiUnsafe> {
 
 
   void SendRegistrationDirect(RegistrationDirectResult result);
+  void SendCurrentTimeUtc(std::int64_t time);
   void SendMyIpInfo(InfoIp info);
-
-
-
-
-
 
   API_LIST(METHOD(4, SendSafeApiData), METHOD(70, SendAsymmetricPublicKey),
            METHOD(67, SendPowParams), METHOD(66, SendRegistrationDirect),
-           METHOD(68, SendResolvedServers), METHOD(47, SendMyIpInfo))
-
-
-
-
+           METHOD(68, SendResolvedServers), METHOD(46, SendCurrentTimeUtc),
+           METHOD(47, SendMyIpInfo))
 
   ClientApiSafe& client_api_safe() { return client_safe_api_; }
 

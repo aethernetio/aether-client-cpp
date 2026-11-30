@@ -3,8 +3,11 @@
 #define AETHER_PEER_PEER_DELIVERY_H_
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <map>
+#include <optional>
 #include <utility>
+#include <vector>
 #include "aether/peer/peer_types.h"
 namespace ae {
 inline constexpr std::uint32_t kPeerDeliveryRaw = 0x31444d41;
@@ -25,6 +28,70 @@ struct PeerDelivery {
 DataBuffer EncodePeerDelivery(PeerDelivery message);
 // Returns the original payload with its original delivery metadata.
 bool DecodePeerDelivery(DataBuffer const& frame, PeerDelivery& output);
+
+#if AE_SUPPORT_P2P
+// Maximum uncompressed application payload of a native kData record.
+std::size_t MaxDirectPeerPayload();
+
+struct PeerDeliveryId {
+  AE_REFLECT_MEMBERS(epoch, number)
+  Uid epoch{};
+  std::uint64_t number{};
+  bool operator==(PeerDeliveryId const&) const = default;
+};
+
+enum class PeerReceiptMethod : std::uint32_t {
+  kRequest = 0x31514441,
+  kReceived = 0x31524441,
+};
+
+struct PeerDeliveryReceipt {
+  AE_REFLECT_MEMBERS(method, id)
+  PeerReceiptMethod method{};
+  PeerDeliveryId id;
+};
+
+// Only carried as authenticated records on the direct session. The ordinary
+// delivery frame remains identical on both routes, even with older peers.
+std::optional<PeerDeliveryReceipt> DecodePeerDeliveryReceipt(
+    DataBuffer const& wire);
+
+class PeerRouteHandover {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::size_t kRequiredReceipts = 3;
+
+  void Select(Uid const& session);
+  bool Confirmed(Uid const& session) const;
+  // Called only after this particular data frame was accepted on the path.
+  bool RequestReceipt(Uid const& session, PeerDeliveryId const& id,
+                      Clock::time_point now, Clock::duration retry_after);
+  // Returns true once, on promotion of this exact session.
+  bool Confirm(Uid const& session, PeerDeliveryId const& id);
+
+ private:
+  struct Sample {
+    PeerDeliveryId id;
+    Clock::time_point sent{};
+  };
+  Uid session_{};
+  std::array<Sample, kRequiredReceipts> pending_{};
+  std::size_t confirmed_{};
+};
+
+// Each authenticated ingress session owns a separate history. A late direct
+// copy can satisfy a request even if the relay copy reached the product first.
+class PeerReceiptHistory {
+ public:
+  bool OnData(PeerDeliveryId const& id);
+  bool OnRequest(PeerDeliveryId const& id);
+
+ private:
+  std::array<PeerDeliveryId, 16> recent_{};
+  std::size_t next_recent_{};
+  std::vector<PeerDeliveryId> waiting_;
+};
+#endif
 
 class PeerDeliveryWindow {
  public:

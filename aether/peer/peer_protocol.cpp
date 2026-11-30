@@ -25,7 +25,8 @@ std::optional<PeerPacket> PeerRootApi::Parse(DataBuffer const& wire) {
   if (!PeerDecode(wire, id, packet.header, packet.body) ||
       packet.header.magic != 0x50504541 || packet.header.app.empty() ||
       packet.header.token.empty() ||
-      packet.header.profile != kDefaultCryptoLibProfile || id < 3 || id > 9) {
+      packet.header.profile != kDefaultCryptoLibProfile || id < 3 ||
+      id > static_cast<MessageId>(PeerMethod::kTcpHello)) {
     return {};
   }
   packet.method = static_cast<PeerMethod>(id);
@@ -33,12 +34,14 @@ std::optional<PeerPacket> PeerRootApi::Parse(DataBuffer const& wire) {
 }
 PeerHandshake::PeerHandshake(PeerIdentity const& identity, Key root,
                              PeerHeader header, bool initiator,
-                             std::optional<Uid> expected)
+                             std::optional<Uid> expected,
+                             std::optional<Uid> tcp_discovery)
     : identity_{identity},
       root_{std::move(root)},
       header_{header},
       initiator_{initiator},
       expected_{expected},
+      tcp_discovery_{tcp_discovery},
       exchange_{std::make_unique<PeerKeyExchange>(initiator)} {
   if (!identity_.certified ||
       !VerifyPeerCertificate(identity_.certificate, root_)) {
@@ -58,8 +61,14 @@ PeerPacket PeerHandshake::Start() {
   return Packet(PeerMethod::kHello, hello_);
 }
 void PeerHandshake::EstablishCipher() {
-  transcript_ = PeerHash(PeerEncode(std::string{"aether-peer-handshake-v1"},
-                                    header_, hello_, reply_, finish_));
+  // Bind TCP's carrier and discovery scope into both identity proofs. UDP
+  // retains its existing transcript for compatibility with deployed peers.
+  transcript_ =
+      tcp_discovery_
+          ? PeerHash(PeerEncode(std::string{"aether-peer-tcp-v1"}, header_,
+                                *tcp_discovery_, hello_, reply_, finish_))
+          : PeerHash(PeerEncode(std::string{"aether-peer-handshake-v1"},
+                                header_, hello_, reply_, finish_));
   cipher_ = std::make_unique<PeerRecordCipher>(exchange_->tx, exchange_->rx);
   exchange_.reset();
 }
@@ -219,7 +228,7 @@ std::optional<PeerSessionMessage> PeerHandshake::Unprotect(
   PeerSessionMessage message;
   if (!plain || !PeerDecode(*plain, message) ||
       message.method < PeerSessionMethod::kConfirm ||
-      message.method > PeerSessionMethod::kPong) {
+      message.method > PeerSessionMethod::kPreferUdp) {
     return {};
   }
   return message;

@@ -18,6 +18,8 @@
 #define AETHER_CLIENT_MESSAGES_P2P_MESSAGE_STREAM_H_
 
 #include <cstdint>
+#include <list>
+#include <memory>
 #include <optional>
 
 #include "aether/client_messages/priority_send_queue.h"
@@ -35,6 +37,7 @@
 #include "aether/connection_manager/client_cloud_manager.h"
 
 #include "aether/actions/action_pool.h"
+#include "aether/peer/peer_delivery.h"
 #include "aether/peer/peer_types.h"
 #include "aether/peer/peer_write_action.h"
 #include "aether/prepared_packet/packet_encoder.h"
@@ -57,16 +60,16 @@ struct RawSendBinding {
 #endif
 class P2pStream final : public ByteIStream {
  public:
+  enum class TransportMode { kAny, kUdpOnly };
   P2pStream(
       AeContext const& ae_context, Ptr<Client> const& client, Uid destination,
       P2pPortHandle handle,
       RequestPolicy::Variant send_request_policy = RequestPolicy::MainServer{},
-      StreamRoutePolicy route_policy = {},
+      StreamRoutePolicy route_policy = {}, StreamSendPolicy send_policy = {},
 #if AE_SUPPORT_RAW_BALANCER
-      StreamSendPolicy send_policy = {}, RawSendBinding binding = {});
-#else
-      StreamSendPolicy send_policy = {});
+      RawSendBinding binding = {},
 #endif
+      TransportMode transport_mode = TransportMode::kAny);
 
   ~P2pStream() override;
 
@@ -86,9 +89,16 @@ class P2pStream final : public ByteIStream {
   Uid const& destination() const;
   struct SendPathTransportView {
     StreamInfo aggregated{};
+    // Eligible transports for an application write at this instant.
     bool linked_udp_endpoint{false};
     bool linked_tcp_endpoint{false};
     bool direct_udp_endpoint{false};
+    bool direct_tcp_endpoint{false};
+    bool direct_confirmed{false};
+    bool relay_for_payload{false};
+    // These relay channels may remain linked as warm backups after cutover.
+    bool relay_udp_endpoint{false};
+    bool relay_tcp_endpoint{false};
   };
   SendPathTransportView InspectSendPathTransport() const;
   std::array<TransportStatistics, kPeerRouteCount> statistics() const;
@@ -99,13 +109,20 @@ class P2pStream final : public ByteIStream {
 
   void ConnectReceive();
   void ConnectSend();
+  bool RelayUsable() const;
+  WriteAction* SendRelay(AeMessage const& frame, bool mirror);
+#if AE_SUPPORT_P2P
+  std::optional<PeerPath> DirectPath(Client& client) const;
+  void UpdatePeerRoute();
+  void PruneFinishedRelayWrites();
+  bool RelayCopyAvailable();
+#endif
 
   std::unique_ptr<CloudServerConnections> MakeDestinationCloudConn(
       Ptr<Cloud> const& cloud,
       std::unique_ptr<IServerConnectionFactory> factory);
   WriteAction* OnWrite(AeMessage&& message);
-  WriteAction* SendNow(AeMessage const& message,
-                       std::optional<AeMessage>& prepared);
+  WriteAction* SendNow(AeMessage const& message);
 
   AeContext ae_context_;
   PtrView<Client> client_;
@@ -115,6 +132,7 @@ class P2pStream final : public ByteIStream {
   RequestPolicy::Variant send_request_policy_;
   StreamRoutePolicy route_policy_;
   StreamSendPolicy send_policy_;
+  TransportMode transport_mode_;
   bool HasCredit(Client& client) const;
 #if AE_SUPPORT_RAW_BALANCER
   RawSendBinding binding_;
@@ -124,6 +142,15 @@ class P2pStream final : public ByteIStream {
   Subscription send_writable_sub_;
   std::optional<FailedWriteAction> failed_write_;
   bool connecting_cloud_{};
+#if AE_SUPPORT_P2P
+  std::shared_ptr<PeerRouteHandover> handover_;
+  struct PendingRelayWrite {
+    EventSystem::Key finished_event{};
+    Subscription completion;
+  };
+  std::list<PendingRelayWrite> pending_relay_writes_;
+  TaskSubscription release_relay_;
+#endif
 
   // connection to destination cloud
   std::unique_ptr<CloudServerConnections> dest_cloud_conn_;
@@ -134,6 +161,7 @@ class P2pStream final : public ByteIStream {
   StreamUpdateEvent stream_update_event_;
 
   Subscription get_client_cloud_sub_;
+  Subscription relay_update_sub_;
   TaskSubscription cloud_retry_sub_;
   Subscription out_data_sub_;
   Subscription peer_changed_sub_;

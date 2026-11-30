@@ -133,6 +133,62 @@ void test_ConfiguredCryptoMatchesPredictionWithoutAdvancingNonce() {
     }
   }
 }
+
+void test_UdpProbeRequiresCurrentAuthenticatedEchoOnCandidate() {
+  AeEnv env;
+  AeContext context{env};
+  ProtocolContext protocol{context};
+  unsigned nonces{};
+  SyncEncryptProvider encryptor{std::make_unique<CountingKeyProvider>(nonces)};
+  SyncDecryptProvider decryptor{std::make_unique<CountingKeyProvider>(nonces)};
+  LoginApi login{encryptor};
+  ClientApiUnsafe client{context.event_system(), decryptor};
+  Uid alias{};
+  alias.value.fill(0xA5);
+  client_server_connection_internal::RegisteredServerUdpProbe probe{
+      protocol, login, client, alias};
+  using Stage = ServerUdpProbe::Stage;
+  TEST_ASSERT_TRUE(probe.Request(Stage::kReachability) == DataBuffer{3});
+  TEST_ASSERT_FALSE(probe.Response(Stage::kReachability, {46}));
+  DataBuffer time_reply;
+  ApiPacker{time_reply}.Pack(MessageId{46}, GenericMessage<std::int64_t>{1});
+  TEST_ASSERT_TRUE(probe.Response(Stage::kReachability, time_reply));
+
+  auto request = probe.Request(Stage::kAuthenticated);
+  PacketReader envelope{request};
+  TEST_ASSERT_TRUE(envelope.TryExtract<MessageId>() == 5);
+  TEST_ASSERT_TRUE(envelope.TryExtract<Uid>() == alias);
+  auto encrypted = envelope.TryExtract<DataBuffer>();
+  TEST_ASSERT_TRUE(encrypted && envelope.eof());
+  auto plain = decryptor.Decrypt(*encrypted);
+  PacketReader command{plain};
+  TEST_ASSERT_TRUE(command.TryExtract<MessageId>() == 51);
+  auto token = command.TryExtract<PackedSize>();
+  TEST_ASSERT_TRUE(token && command.eof());
+  auto const current = static_cast<std::uint64_t>(*token);
+  auto ack = [&](std::uint64_t id) {
+    DataBuffer inner;
+    ApiPacker{inner}.Pack(MessageId{72}, GenericMessage<PackedSize>{id});
+    ApiPacker{inner}.Pack(MessageId{24}, GenericMessage<>{});
+    DataBuffer reply;
+    ApiPacker{reply}.Pack(MessageId{4},
+                          GenericMessage<DataBuffer>{encryptor.Encrypt(inner)});
+    return reply;
+  };
+  TEST_ASSERT_FALSE(probe.Response(Stage::kAuthenticated, time_reply));
+  TEST_ASSERT_FALSE(probe.Response(Stage::kAuthenticated, ack(0)));
+  auto good = ack(current);
+  auto tampered = good;
+  tampered.back() ^= 1;
+  TEST_ASSERT_FALSE(probe.Response(Stage::kAuthenticated, tampered));
+  unsigned coalesced{};
+  Subscription received =
+      client.client_api_safe().ping_ack_event.Subscribe([&]() { ++coalesced; });
+  TEST_ASSERT_TRUE(probe.Response(Stage::kAuthenticated, good));
+  TEST_ASSERT_EQUAL_UINT(1, coalesced);
+  probe.Request(Stage::kAuthenticated);
+  TEST_ASSERT_FALSE(probe.Response(Stage::kAuthenticated, good));
+}
 #endif
 }  // namespace ae::test_authorized_api_call_size
 
@@ -146,6 +202,8 @@ int test_authorized_api_call_size() {
     AE_CRYPTO_SYNC == AE_HYDRO_CRYPTO_SK
   RUN_TEST(ae::test_authorized_api_call_size::
                test_ConfiguredCryptoMatchesPredictionWithoutAdvancingNonce);
+  RUN_TEST(ae::test_authorized_api_call_size::
+               test_UdpProbeRequiresCurrentAuthenticatedEchoOnCandidate);
 #endif
   return UNITY_END();
 }

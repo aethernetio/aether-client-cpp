@@ -67,4 +67,8 @@ void ClientApiUnsafe::SendMyIpInfo(InfoIp info) {
   my_ip_event.Emit(std::move(info));
 }
 
+// The connectivity probe consumes its reply on the candidate socket. A
+// delayed duplicate can still reach the regular decoder after handover.
+void ClientApiUnsafe::SendCurrentTimeUtc(std::int64_t) {}
+
 }  // namespace ae

@@ -60,6 +60,7 @@ class PingCloudServers {
 
    private:
     void Start();
+    void ChannelChanged();
     bool IsCurrentRxTarget() const;
 
     template <typename F>
@@ -85,6 +86,8 @@ class PingCloudServers {
     std::optional<Ping> ping_;
     bool stop_{false};
     Subscription link_state_sub_;
+    Subscription channel_changed_sub_;
+    TaskSubscription channel_restart_;
     TaskSubscription start_sub_;
     TaskSubscription rx_window_sub_;
     TaskSubscription restream_sub_;

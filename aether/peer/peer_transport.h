@@ -37,9 +37,14 @@ class PeerTransport {
   PeerTransport& operator=(PeerTransport const&) = delete;
   void Connect(DirectPeer const& peer);
   void SetKeepBackupChannels(Uid const& peer, bool enabled);
+  // Bit N represents a live stream allowing the direct routes in mask N.
+  void SetTcpRoutePolicies(Uid const& peer, std::uint8_t policies);
   bool Send(Uid const& uid, DataBuffer const& data, bool lan = true,
             bool direct_ip = true, PeerRoute* selected_route = nullptr,
-            bool hole_punching = true);
+            bool hole_punching = true, PeerPath* sent_path = nullptr,
+            bool udp_only = false, PeerSendResult* result = nullptr);
+  // Send on this authenticated session only. Used for path-specific receipts.
+  bool SendOnPath(Uid const& uid, Uid const& session, DataBuffer const& data);
   std::optional<PeerPath> BestPath(Uid const& uid, bool lan = true,
                                    bool direct_ip = true,
                                    bool hole_punching = true) const;
@@ -58,8 +63,11 @@ class PeerTransport {
   PeerRegistry const& registry() const;
   Event<void(Uid const&, DataBuffer const&, PeerRoute)> const& message_event()
       const;
+  Event<void(Uid const&, DataBuffer const&, PeerPath const&)> const&
+  path_message_event() const;
   Event<void()> const& changed_event() const;
   std::vector<AddressPort> listen_endpoints() const;
+  std::vector<PeerListenEndpoint> listen_interfaces() const;
 
  private:
   struct Impl;

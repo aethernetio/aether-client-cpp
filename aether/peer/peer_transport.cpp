@@ -12,7 +12,9 @@
 #  include <tuple>
 #  include "aether/ae_actions/ping.h"
 #  include "aether/clock.h"
+#  include "aether/peer/peer_path_matrix.h"
 #  include "aether/peer/peer_protocol.h"
+#  include "aether/peer/peer_tcp.h"
 #  include "aether/peer/peer_udp.h"
 #  include "aether/tasks/manual_task_scheduler.h"
 #  include "aether/tele.h"
@@ -60,6 +62,14 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     std::size_t socket{};
     AddressPort endpoint{};
     PeerRoute route{};
+    bool outgoing{};
+    std::optional<Uid> expected;
+    Uid discovery_instance{};
+#  if AE_SUPPORT_TCP
+    std::unique_ptr<PeerTcp> tcp;
+    Time udp_proven{};
+    bool consent_sent{}, remote_consent{};
+#  endif
     Uid punch_peer{};
     std::unique_ptr<PeerHandshake> session;
     PeerPath view;
@@ -76,6 +86,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     StatisticsCounter<Duration, AE_STATISTICS_RESPONSE_WINDOW_SIZE> rtts;
     Duration selected_rtt{};
     bool probe_timed_out{};
+    bool probe_blocked{};
 #  endif
     unsigned attempts{};
     std::uint16_t loss_window{};
@@ -96,6 +107,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         connectivity{*connectivity_owner},
         registry{context},
         messages{context},
+        path_messages{context},
         rendezvous_datagrams{context} {
     if (settings.app_id.empty() || settings.services.size() > 32 ||
         settings.direct_peers.size() > 32 || settings.discovery_port == 0) {
@@ -137,24 +149,12 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         throw std::invalid_argument("Invalid local peer identity");
       }
     }
-    for (auto const& address : PeerUdp::Interfaces()) {
-      AddInterface(address);
-    }
-    if (sockets.empty()) {
-      throw std::runtime_error("No native peer interfaces");
-    }
-#  if AE_SUPPORT_LAN
-    if (settings.discovery) {
-      discovery = std::make_unique<PeerUdp>(Address{IpV4Addr {
-                                              {0, 0, 0, 0}
-                                            }},
-                                            settings.discovery_port, true);
-    }
-#  else
+#  if !AE_SUPPORT_LAN
     if (settings.discovery) {
       throw std::invalid_argument("LAN is disabled in this build");
     }
 #  endif
+    RefreshInterfaces();
   }
   ~Impl() {
     tick.Reset();
@@ -163,32 +163,82 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       connectivity.RemovePeerRxWindow(path->schedule_id);
     }
   }
-  void AddSocket(Address const& address, std::uint16_t port, PunchLane lane) {
-    auto socket = std::make_unique<PeerUdp>(address, port, false, true);
+  void AddSocket(PeerInterface const& iface, std::uint16_t port, PunchLane lane,
+                 bool require_pin) {
+    auto const& address = iface.address;
+    // Distinct remote adapters may have identical addresses. Allocate a
+    // distinct advertised endpoint even on kernels allowing a shared tuple.
+    if (port &&
+        std::any_of(sockets.begin(), sockets.end(), [&](auto const& socket) {
+          return socket && socket->local() == address && socket->port() == port;
+        })) {
+      port = 0;
+    }
+    auto open_udp = [&] {
+      return std::make_unique<PeerUdp>(address, port, false, true, iface.index,
+                                       require_pin);
+    };
+    auto socket = open_udp();
+#  if AE_SUPPORT_TCP && (AE_SUPPORT_DIRECT_IP || AE_SUPPORT_LAN)
+    std::unique_ptr<PeerTcp> listener;
+    if (lane == PunchLane::kStandard) {
+      // An ephemeral UDP port can already belong to an unrelated TCP listener.
+      auto listen = [&] {
+        return PeerTcp::Listen({address, socket->port()}, iface.index,
+                               require_pin);
+      };
+      listener = listen();
+      for (unsigned i = 1; !listener && port == 0 && i < 4; ++i) {
+        socket = open_udp();
+        listener = listen();
+      }
+    }
+#  endif
     auto free = std::find(sockets.begin(), sockets.end(), nullptr);
     auto index = static_cast<std::size_t>(free - sockets.begin());
     if (free == sockets.end()) {
-      if (sockets.size() >= 64) {
-        return;
-      }
       sockets.emplace_back(std::move(socket));
       socket_ids.push_back(RandomPeerToken());
       socket_lanes.push_back(lane);
+      required_pins.push_back(require_pin);
+#  if AE_SUPPORT_TCP
+      listeners.emplace_back();
+#  endif
     } else {
       *free = std::move(socket);
       socket_ids[index] = RandomPeerToken();
       socket_lanes[index] = lane;
+      required_pins[index] = require_pin;
     }
+#  if AE_SUPPORT_TCP && (AE_SUPPORT_DIRECT_IP || AE_SUPPORT_LAN)
+    listeners[index] = std::move(listener);
+#  endif
   }
-  void AddInterface(Address const& address) {
-    AddSocket(address, settings.listen_port, PunchLane::kStandard);
-
+  bool AddInterface(PeerInterface const& iface, bool require_pin) {
+    bool added = false;
+    auto ensure = [&](std::uint16_t port, PunchLane lane) {
+      for (std::size_t i = 0; i < sockets.size(); ++i) {
+        if (sockets[i] && sockets[i]->local() == iface.address &&
+            sockets[i]->interface_index() == iface.index &&
+            socket_lanes[i] == lane) {
+          return;
+        }
+      }
+      try {
+        AddSocket(iface, port, lane, require_pin);
+        added = true;
+      } catch (std::runtime_error const&) {
+        // Interface removal or a bind conflict affects only this lane.
+      }
+    };
+    ensure(settings.listen_port, PunchLane::kStandard);
 #  if AE_SUPPORT_HOLE_PUNCH
     if (settings.rendezvous && settings.rendezvous->dual_socket) {
-      AddSocket(address, 0, PunchLane::kFirst);
-      AddSocket(address, 0, PunchLane::kSecond);
+      ensure(0, PunchLane::kFirst);
+      ensure(0, PunchLane::kSecond);
     }
 #  endif
+    return added;
   }
   void Stop() {
     stopped = true;
@@ -215,59 +265,189 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       assert(false && "Peer poll task allocation failed");
     }
   }
-  void Connect(AddressPort const& endpoint, std::optional<Uid> expected,
-               PeerRoute route) {
-    if (!identity.certified) {
+  struct Target {
+    AddressPort endpoint;
+    std::optional<Uid> expected;
+    PeerRoute route;
+    Uid discovery_instance;
+    bool tcp;
+    std::uint32_t advertised_index{};
+  };
+  bool CanRetireTcp(Uid const& uid, PeerRoute tcp_route) const {
+    auto mask = [](PeerRoute route) {
+      return PeerRouteMask(route == PeerRoute::kLan,
+                           route == PeerRoute::kDirectIp,
+                           route == PeerRoute::kHolePunch);
+    };
+    unsigned udp_routes = 0;
+    for (auto const& path : paths) {
+      if (path->view.uid == uid && path->view.protocol == Protocol::kUdp &&
+          Connected(*path)) {
+        udp_routes |= mask(path->route);
+      }
+    }
+    if (!udp_routes) {
+      return false;
+    }
+    auto const it = tcp_policies.find(uid);
+    if (it == tcp_policies.end()) {
+      return true;
+    }
+    for (unsigned allowed = 1; allowed < 8; ++allowed) {
+      if ((it->second & (1U << allowed)) && (allowed & mask(tcp_route)) &&
+          !(allowed & udp_routes)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  bool StartDial(std::size_t index, Target const& target, Protocol protocol) {
+    auto const& endpoint = target.endpoint;
+    if (!sockets[index] || socket_lanes[index] != PunchLane::kStandard ||
+        !PeerAddressesCompatible(sockets[index]->local(), endpoint.address)) {
+      return false;
+    }
+    auto known = known_instances.find(target.discovery_instance);
+    auto uid = target.expected;
+    if (!uid && known != known_instances.end()) {
+      uid = known->second;
+    }
+    if (protocol == Protocol::kTcp &&
+        (!target.tcp || (uid && CanRetireTcp(*uid, target.route)))) {
+      return false;
+    }
+    bool const exists =
+        std::any_of(paths.begin(), paths.end(), [&](auto const& p) {
+          return p->socket == index && p->route == target.route &&
+                 p->view.protocol == protocol &&
+                 (!target.expected ||
+                  (p->outgoing && p->expected == target.expected) ||
+                  (p->view.authenticated && p->view.uid == *target.expected)) &&
+                 peer_transport_internal::SameEndpoint(p->endpoint, endpoint);
+        });
+    if (exists) {
+      return false;
+    }
+    auto path = std::make_unique<Path>(context);
+    path->socket = index;
+    path->endpoint = endpoint;
+    path->route = target.route;
+    path->expected = target.expected;
+    path->discovery_instance = target.discovery_instance;
+    path->outgoing = true;
+    path->view.protocol = protocol;
+    path->view.local = sockets[index]->local();
+    path->view.local_port = sockets[index]->port();
+    path->view.local_interface_index = sockets[index]->interface_index();
+    path->view.interface_pinned = sockets[index]->interface_pinned();
+    path->view.remote = endpoint;
+    path->view.advertised_remote_interface_index = target.advertised_index;
+    path->view.route = target.route;
+#  if AE_SUPPORT_TCP
+    if (protocol == Protocol::kTcp) {
+      path->tcp =
+          PeerTcp::Dial(path->view.local, endpoint,
+                        path->view.local_interface_index, required_pins[index]);
+      if (!path->tcp) {
+        return false;
+      }
+      path->view.local_port = path->tcp->local().port;
+      path->view.interface_pinned = path->tcp->interface_pinned();
+    }
+#  endif
+    PeerHeader header;
+    header.app = settings.app_id;
+    header.token = RandomPeerToken();
+    auto scope = protocol == Protocol::kTcp
+                     ? std::optional{target.discovery_instance}
+                     : std::nullopt;
+    path->session = std::make_unique<PeerHandshake>(
+        identity, root, header, true, target.expected, scope);
+    auto hello = path->session->Start();
+    if (protocol == Protocol::kTcp) {
+      // The LAN nonce is observed on multicast. An active TCP connection
+      // alone cannot establish a LAN discovery route or publish identity.
+      hello.method = PeerMethod::kTcpHello;
+      hello.body = PeerEncode(target.discovery_instance, hello.body);
+    }
+    SendFlight(*path, hello);
+    paths.emplace_back(std::move(path));
+    return true;
+  }
+  void DialCandidates() {
+    if (!identity.certified || sockets.empty()) {
       return;
     }
-    auto known =
-        known_endpoints.find(std::pair{endpoint.address, endpoint.port});
-    auto uid = expected ? expected
-                        : (known != known_endpoints.end()
-                               ? std::optional<Uid>{known->second}
-                               : std::nullopt);
-    if (uid) {
-      auto policy = keep_backups.find(*uid);
-      if (policy != keep_backups.end() && !policy->second && Best(*uid)) {
-        return;
-      }
+    std::vector<Target> targets;
+#  if AE_SUPPORT_DIRECT_IP
+    for (auto const& peer : settings.direct_peers) {
+      targets.push_back(
+          {peer.endpoint, peer.uid, PeerRoute::kDirectIp, {}, true});
     }
-    for (std::size_t index = 0; index < sockets.size(); ++index) {
-      if (!sockets[index] || socket_lanes[index] != PunchLane::kStandard) {
-        continue;
+#  endif
+#  if AE_SUPPORT_LAN
+    for (auto const& candidate : registry.candidates_) {
+      targets.push_back({candidate.endpoint,
+                         {},
+                         PeerRoute::kLan,
+                         candidate.token,
+                         candidate.tcp_listener,
+                         candidate.advertised_interface_index});
+    }
+#  endif
+    if (targets.empty()) {
+      return;
+    }
+    constexpr std::size_t carriers = AE_SUPPORT_TCP ? 2 : 1;
+    auto const combinations = targets.size() * sockets.size() * carriers;
+    // Reserve capacity for inbound sessions and rendezvous. When the native
+    // socket budget is full, resume at the next combination on the next round.
+    auto pending = std::count_if(paths.begin(), paths.end(), [](auto const& p) {
+      return p->outgoing && !p->session->ready();
+    });
+    for (std::size_t walked = 0;
+         walked < combinations && pending < 24 && paths.size() < 64; ++walked) {
+      auto const slot = dial_cursor % combinations;
+      dial_cursor = (slot + 1) % combinations;
+      auto const pair = slot / carriers;
+      // Interleave destinations and local addresses before revisiting a pair.
+      auto const [target, local] = peer_path_matrix_internal::PairAt(
+          targets.size(), sockets.size(), pair);
+      auto const carrier =
+          slot % carriers == 0 ? Protocol::kUdp : Protocol::kTcp;
+      if (StartDial(local, targets[target], carrier)) {
+        ++pending;
       }
-      auto const exists =
-          std::any_of(paths.begin(), paths.end(), [&](auto const& p) {
-            return p->socket == index && p->route == route &&
-                   peer_transport_internal::SameEndpoint(p->endpoint, endpoint);
-          });
-      if (exists || paths.size() >= 64) {
-        continue;
-      }
-      auto path = std::make_unique<Path>(context);
-      path->socket = index;
-      path->endpoint = endpoint;
-      path->route = route;
-      PeerHeader header;
-      header.app = settings.app_id;
-      header.token = RandomPeerToken();
-      path->session = std::make_unique<PeerHandshake>(identity, root, header,
-                                                      true, expected);
-      path->view.local = sockets[index]->local();
-      path->view.remote = endpoint;
-      path->view.route = route;
-      auto hello = path->session->Start();
-      SendFlight(*path, hello);
-      paths.emplace_back(std::move(path));
     }
   }
-  PeerSendResult TrySendPacket(Path& path, PeerPacket const& packet) {
-    auto wire = PeerRootApi::Pack(packet);
+  PeerSendResult TryWire(Path& path, DataBuffer const& wire) {
+#  if AE_SUPPORT_TCP
+    if (path.tcp) {
+      auto result = path.tcp->TrySend(wire);
+      if (result == PeerSendResult::kSent) {
+        path.view.statistics.wire_sent_bytes +=
+            PeerTcp::FramedSize(wire.size());
+      }
+      poll_busy |= path.tcp->pending_write();
+      return result;
+    }
+#  endif
     auto result = sockets[path.socket]->TrySend(path.endpoint, wire);
     if (result == PeerSendResult::kSent) {
       path.view.statistics.wire_sent_bytes += wire.size();
     }
     return result;
+  }
+  PeerSendResult TrySendPacket(Path& path, PeerPacket const& packet) {
+#  if AE_SUPPORT_TCP
+    if (path.tcp && !path.flight.empty()) {
+      RetryFlight(path);
+      if (!path.flight.empty()) {
+        return PeerSendResult::kBlocked;
+      }
+    }
+#  endif
+    return TryWire(path, PeerRootApi::Pack(packet));
   }
   bool SendPacket(Path& path, PeerPacket const& packet) {
     return TrySendPacket(path, packet) == PeerSendResult::kSent;
@@ -280,9 +460,12 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   }
   void RetryFlight(Path& path) {
     if (path.targets.empty()) {
-      if (sockets[path.socket]->Send(path.endpoint, path.flight)) {
-        path.view.statistics.wire_sent_bytes += path.flight.size();
+      [[maybe_unused]] auto result = TryWire(path, path.flight);
+#  if AE_SUPPORT_TCP
+      if (path.tcp && result == PeerSendResult::kSent) {
+        path.flight.clear();
       }
+#  endif
     } else {
       for (auto const& target : path.targets) {
         if (sockets[path.socket]->Send(target, path.flight)) {
@@ -299,6 +482,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         plan.pairs.empty() || plan.pairs.size() > 32) {
       return false;
     }
+    bool usable = false;
     for (auto const& pair : plan.pairs) {
       auto socket =
           std::find(socket_ids.begin(), socket_ids.end(), pair.socket);
@@ -310,6 +494,14 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       if (!sockets[index] || socket_lanes[index] != pair.lane) {
         return false;
       }
+      auto const& local = sockets[index]->local();
+      bool external_ok = PeerAddressesCompatible(local, pair.external.address);
+      bool local_ok = ValidRendezvousEndpoint(pair.local) &&
+                      PeerAddressesCompatible(local, pair.local.address);
+      if (!external_ok && !local_ok) {
+        continue;
+      }
+      usable = true;
       if (std::any_of(paths.begin(), paths.end(), [&](auto const& path) {
             return path->socket == index &&
                    path->session->header().token == pair.token;
@@ -321,17 +513,22 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       }
       auto path = std::make_unique<Path>(context);
       path->socket = index;
-      path->endpoint = pair.external;
+      path->endpoint = external_ok ? pair.external : pair.local;
       path->route = PeerRoute::kHolePunch;
       path->punch_peer = plan.peer;
       path->punch_started = false;
       path->punch_initiator = pair.initiator;
       path->view.local = sockets[index]->local();
-      path->view.remote = pair.external;
+      path->view.local_port = sockets[index]->port();
+      path->view.local_interface_index = sockets[index]->interface_index();
+      path->view.interface_pinned = sockets[index]->interface_pinned();
+      path->view.remote = path->endpoint;
       path->view.route = path->route;
       path->view.punch_lane = pair.lane;
-      path->targets.push_back(pair.external);
-      if (ValidRendezvousEndpoint(pair.local) &&
+      if (external_ok) {
+        path->targets.push_back(pair.external);
+      }
+      if (local_ok &&
           !peer_transport_internal::SameEndpoint(pair.local, pair.external)) {
         path->targets.push_back(pair.local);
       }
@@ -342,7 +539,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
           identity, root, header, pair.initiator, plan.peer);
       paths.push_back(std::move(path));
     }
-    return true;
+    return usable;
 
 #  else
     static_cast<void>(plan);
@@ -419,15 +616,16 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
 #  endif
   }
   Path* Best(Uid const& uid, bool lan = true, bool direct_ip = true,
-             bool hole_punching = true,
-             std::span<Path* const> excluded = {}) const {
+             bool hole_punching = true, std::span<Path* const> excluded = {},
+             bool udp_only = false) const {
     Path* best{};
     for (auto const& p : paths) {
       if (std::find(excluded.begin(), excluded.end(), p.get()) !=
           excluded.end()) {
         continue;
       }
-      if (!Connected(*p) || p->view.uid != uid) {
+      if ((udp_only && p->view.protocol != Protocol::kUdp) || !Connected(*p) ||
+          p->view.uid != uid) {
         continue;
       }
       if ((p->route == PeerRoute::kLan && (!AE_SUPPORT_LAN || !lan)) ||
@@ -437,12 +635,12 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
            (!AE_SUPPORT_HOLE_PUNCH || !hole_punching))) {
         continue;
       }
-      if (!best ||
-          (peer_transport_internal::Priority(p->route) >
-           peer_transport_internal::Priority(best->route)) ||
-          (p->route == best->route &&
-           peer_transport_internal::Score(p->view) <
-               peer_transport_internal::Score(best->view))) {
+      auto rank = [](PeerPath const& view) {
+        return std::tuple{view.protocol == Protocol::kUdp,
+                          peer_transport_internal::Priority(view.route),
+                          -peer_transport_internal::Score(view)};
+      };
+      if (!best || rank(p->view) > rank(best->view)) {
         best = p.get();
       }
     }
@@ -496,23 +694,35 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     }
   }
   bool Connected(Path const& path) const {
+#  if AE_SUPPORT_TCP
+    if (path.tcp && (path.tcp->failed() || path.tcp->retiring())) {
+      return false;
+    }
+#  endif
     return path.session->ready() && !path.hard_failed &&
            (!AE_ENABLE_PING ||
             path.view.receive_presence.IsOnline(
                 Now(), connectivity.offline_detection_timeout()));
   }
   void RefreshInterfaces() {
-    std::vector<Address> available;
+    std::vector<PeerInterface> available;
     try {
-      available = PeerUdp::Interfaces();
+      available = PeerUdp::ActiveInterfaces();
     } catch (std::runtime_error const&) {
       return;
     }
     bool changed = false;
     for (std::size_t index = 0; index < sockets.size(); ++index) {
-      if (!sockets[index] ||
-          std::find(available.begin(), available.end(),
-                    sockets[index]->local()) != available.end()) {
+      auto const& socket = sockets[index];
+      if (!socket) {
+        continue;
+      }
+      auto iface = PeerInterface{socket->local(), socket->interface_index()};
+      bool strict =
+          peer_udp_internal::AddressOverlaps(available, iface.address);
+      if (std::binary_search(available.begin(), available.end(), iface) &&
+          (!strict || required_pins[index])) {
+        required_pins[index] = strict;
         continue;
       }
       std::erase_if(paths, [&](auto const& path) {
@@ -523,22 +733,28 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         return true;
       });
       sockets[index].reset();
+#  if AE_SUPPORT_TCP
+      listeners[index].reset();
+      std::erase_if(incoming_tcp, [index](auto const& accepted) {
+        return accepted.socket == index;
+      });
+#  endif
       changed = true;
     }
-    for (auto const& address : available) {
-      if (std::any_of(sockets.begin(), sockets.end(), [&](auto const& socket) {
-            return socket && socket->local() == address;
-          })) {
-        continue;
-      }
-      try {
-        AddInterface(address);
-        changed = true;
-      } catch (std::runtime_error const&) {
-        // An interface can disappear between enumeration and bind. Other
-        // interfaces and cloud delivery continue; the next scan tries again.
+    for (auto const& iface : available) {
+      changed |= AddInterface(
+          iface, peer_udp_internal::AddressOverlaps(available, iface.address));
+    }
+#  if AE_SUPPORT_TCP && (AE_SUPPORT_DIRECT_IP || AE_SUPPORT_LAN)
+    for (std::size_t i = 0; i < sockets.size(); ++i) {
+      if (sockets[i] && socket_lanes[i] == PunchLane::kStandard &&
+          !listeners[i]) {
+        listeners[i] =
+            PeerTcp::Listen({sockets[i]->local(), sockets[i]->port()},
+                            sockets[i]->interface_index(), required_pins[i]);
       }
     }
+#  endif
 #  if AE_SUPPORT_LAN
     if (settings.discovery && (changed || !discovery)) {
       discovery.reset();
@@ -553,6 +769,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     }
 #  endif
     if (changed) {
+      dial_due = true;
       Publish();
     }
   }
@@ -572,6 +789,15 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       socket->Announce(settings.discovery_port,
                        PeerRootApi::Pack({PeerMethod::kDiscover, header,
                                           PeerEncode(advertisement)}));
+      bool tcp = false;
+#    if AE_SUPPORT_TCP
+      tcp = listeners[index] != nullptr;
+#    endif
+      socket->Announce(
+          settings.discovery_port,
+          PeerRootApi::Pack(
+              {PeerMethod::kDiscoverInterface, header,
+               PeerEncode(advertisement, socket->interface_index(), tcp)}));
     }
 
 #  else
@@ -582,13 +808,22 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
 #  if AE_SUPPORT_LAN
 
     auto packet = PeerRootApi::Parse(datagram.data);
-    if (!packet || packet->method != PeerMethod::kDiscover ||
+    if (!packet ||
+        (packet->method != PeerMethod::kDiscover &&
+         packet->method != PeerMethod::kDiscoverInterface) ||
         packet->header.app != settings.app_id ||
         packet->header.token == instance) {
       return;
     }
     peer_transport_internal::Advertisement advertisement;
-    if (!PeerDecode(packet->body, advertisement) || advertisement.port == 0 ||
+    std::uint32_t remote_index{};
+    bool tcp{};
+    bool const indexed = packet->method == PeerMethod::kDiscoverInterface;
+    bool valid =
+        indexed ? PeerDecode(packet->body, advertisement, remote_index, tcp) &&
+                      remote_index
+                : PeerDecode(packet->body, advertisement);
+    if (!valid || advertisement.port == 0 ||
         advertisement.services.size() > 32) {
       return;
     }
@@ -603,8 +838,19 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       if (registry.candidates_.size() >= 128) {
         return;
       }
-      registry.candidates_.push_back(
-          {packet->header.token, endpoint, advertisement.services});
+      registry.candidates_.push_back({packet->header.token, endpoint,
+                                      advertisement.services, tcp,
+                                      remote_index});
+      dial_due = true;
+      registry.changed_.Emit();
+      if (stopped) {
+        return;
+      }
+    } else if (indexed && (found->tcp_listener != tcp ||
+                           found->advertised_interface_index != remote_index)) {
+      found->tcp_listener = tcp;
+      found->advertised_interface_index = remote_index;
+      dial_due = true;
       registry.changed_.Emit();
       if (stopped) {
         return;
@@ -612,12 +858,119 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     }
     candidate_seen[std::tuple{packet->header.token, endpoint.address,
                               endpoint.port}] = Clock::now();
-    Connect(endpoint, {}, PeerRoute::kLan);
 
 #  else
     static_cast<void>(datagram);
 #  endif
   }
+  // TCP's byte stream must be tied to exactly one handshake. An accepted
+  // socket has no identity until the same certificate exchange as UDP succeeds.
+#  if AE_SUPPORT_TCP
+  struct IncomingTcp {
+    std::size_t socket;
+    std::unique_ptr<PeerTcp> stream;
+    Time created{Clock::now()};
+  };
+  void PollTcp() {
+    for (std::size_t i = 0; i < listeners.size(); ++i) {
+      while (listeners[i] && incoming_tcp.size() < 16 &&
+             incoming_tcp.size() + paths.size() < 64) {
+        auto stream = listeners[i]->Accept();
+        if (!stream) {
+          break;
+        }
+        incoming_tcp.push_back({i, std::move(stream)});
+      }
+    }
+    for (auto it = incoming_tcp.begin(); it != incoming_tcp.end();) {
+      auto wire = it->stream->Receive();
+      if (!wire) {
+        if (it->stream->failed() ||
+            Clock::now() - it->created > std::chrono::seconds{5}) {
+          it = incoming_tcp.erase(it);
+        } else {
+          ++it;
+        }
+        continue;
+      }
+      auto index = it->socket;
+      auto stream = std::move(it->stream);
+      it = incoming_tcp.erase(it);
+      auto packet = PeerRootApi::Parse(*wire);
+      Uid discovery_instance;
+      DataBuffer hello;
+      if (!identity.certified || !packet ||
+          packet->header.app != settings.app_id ||
+          packet->method != PeerMethod::kTcpHello ||
+          !PeerDecode(packet->body, discovery_instance, hello) ||
+          paths.size() >= 64) {
+        continue;
+      }
+      auto const lan = !discovery_instance.empty();
+      if ((lan && (!AE_SUPPORT_LAN || !settings.discovery ||
+                   discovery_instance != instance)) ||
+          (!lan && !AE_SUPPORT_DIRECT_IP)) {
+        continue;
+      }
+      auto incoming = std::make_unique<Path>(context);
+      incoming->socket = index;
+      incoming->endpoint = stream->remote();
+      incoming->route = lan ? PeerRoute::kLan : PeerRoute::kDirectIp;
+      incoming->view.local = stream->local().address;
+      incoming->view.local_port = stream->local().port;
+      incoming->view.local_interface_index = sockets[index]->interface_index();
+      incoming->view.interface_pinned = stream->interface_pinned();
+      incoming->view.remote = stream->remote();
+      incoming->view.protocol = Protocol::kTcp;
+      incoming->view.route = incoming->route;
+      incoming->tcp = std::move(stream);
+      incoming->session =
+          std::make_unique<PeerHandshake>(identity, root, packet->header, false,
+                                          std::nullopt, discovery_instance);
+      auto* path = incoming.get();
+      paths.push_back(std::move(incoming));
+      packet->method = PeerMethod::kHello;
+      packet->body = std::move(hello);
+      OnPacket(*path, path->endpoint, *packet,
+               PeerTcp::FramedSize(wire->size()));
+      if (stopped) {
+        return;
+      }
+    }
+    // Callbacks may add paths. The pointees remain stable until the cleanup
+    // phase at the end of Poll; don't retain an iterator across dispatch.
+    for (std::size_t pos = 0; pos < paths.size(); ++pos) {
+      auto* path = paths[pos].get();
+      if (!path->tcp) {
+        continue;
+      }
+      if (!path->flight.empty()) {
+        RetryFlight(*path);
+      }
+      for (unsigned n = 0; n < 256; ++n) {
+        auto frame = path->tcp->Receive();
+        if (!frame) {
+          break;
+        }
+        auto packet = PeerRootApi::Parse(*frame);
+        if (!packet || packet->header.token != path->session->header().token ||
+            packet->header.app != settings.app_id ||
+            packet->method == PeerMethod::kTcpHello ||
+            packet->method == PeerMethod::kDiscover ||
+            packet->method == PeerMethod::kDiscoverInterface ||
+            packet->method == PeerMethod::kPunch) {
+          path->hard_failed = true;
+          break;
+        }
+        OnPacket(*path, path->endpoint, *packet,
+                 PeerTcp::FramedSize(frame->size()));
+        if (stopped) {
+          return;
+        }
+      }
+    }
+  }
+#  endif
   void OnDatagram(std::size_t index, PeerDatagram const& datagram) {
 #  if AE_SUPPORT_HOLE_PUNCH
     if (IsRendezvousDatagram(datagram.data)) {
@@ -625,15 +978,16 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       return;
     }
 #  endif
-
     auto packet = PeerRootApi::Parse(datagram.data);
     if (!packet || packet->header.app != settings.app_id ||
-        packet->method == PeerMethod::kDiscover || !identity.certified) {
+        packet->method == PeerMethod::kDiscover ||
+        packet->method == PeerMethod::kDiscoverInterface ||
+        packet->method == PeerMethod::kTcpHello || !identity.certified) {
       return;
     }
     Path* path{};
     for (auto const& item : paths) {
-      if (item->socket == index &&
+      if (item->socket == index && item->view.protocol == Protocol::kUdp &&
           item->session->header().token == packet->header.token &&
           ((!item->session->ready() && item->route == PeerRoute::kHolePunch) ||
            peer_transport_internal::SameEndpoint(item->endpoint,
@@ -666,36 +1020,44 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       incoming->session = std::make_unique<PeerHandshake>(
           identity, root, packet->header, false);
       incoming->view.local = sockets[index]->local();
+      incoming->view.local_port = sockets[index]->port();
+      incoming->view.local_interface_index = sockets[index]->interface_index();
+      incoming->view.interface_pinned = sockets[index]->interface_pinned();
       incoming->view.remote = datagram.source;
       incoming->view.route = incoming->route;
       path = incoming.get();
       paths.emplace_back(std::move(incoming));
     }
-    path->view.statistics.wire_received_bytes += datagram.data.size();
+    OnPacket(*path, datagram.source, *packet, datagram.data.size());
+  }
+  void OnPacket(Path& selected, AddressPort const& source,
+                PeerPacket const& packet, std::size_t bytes) {
+    auto* path = &selected;
+    path->view.statistics.wire_received_bytes += bytes;
     if (!path->session->ready()) {
-      if (!path->punch_started && packet->method != PeerMethod::kPunch) {
-        if (path->punch_initiator || packet->method != PeerMethod::kHello) {
+      if (!path->punch_started && packet.method != PeerMethod::kPunch) {
+        if (path->punch_initiator || packet.method != PeerMethod::kHello) {
           return;
         }
         path->punch_started = true;
         path->created = Clock::now();
       }
       if (path->route == PeerRoute::kHolePunch &&
-          packet->method == PeerMethod::kPunch) {
+          packet.method == PeerMethod::kPunch) {
         if (path->targets.size() < 4 &&
             std::none_of(path->targets.begin(), path->targets.end(),
                          [&](auto const& target) {
-                           return peer_transport_internal::SameEndpoint(
-                               target, datagram.source);
+                           return peer_transport_internal::SameEndpoint(target,
+                                                                        source);
                          })) {
-          path->targets.push_back(datagram.source);
+          path->targets.push_back(source);
         }
         return;
       }
-      auto response = path->session->Receive(*packet);
+      auto response = path->session->Receive(packet);
       if (response || path->session->ready()) {
-        path->endpoint = datagram.source;
-        path->view.remote = datagram.source;
+        path->endpoint = source;
+        path->view.remote = source;
         path->targets.clear();
       }
       if (response) {
@@ -704,11 +1066,13 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       if (path->session->ready()) {
         path->view.uid = path->session->remote_uid();
         path->view.session = path->session->header().token;
-        auto key = std::pair{path->endpoint.address, path->endpoint.port};
-        if (known_endpoints.size() >= 256 && !known_endpoints.contains(key)) {
-          known_endpoints.erase(known_endpoints.begin());
+        if (!path->discovery_instance.empty()) {
+          if (known_instances.size() >= 128 &&
+              !known_instances.contains(path->discovery_instance)) {
+            known_instances.erase(known_instances.begin());
+          }
+          known_instances[path->discovery_instance] = path->view.uid;
         }
-        known_endpoints[key] = path->view.uid;
         path->view.authenticated = true;
         path->view.connected = !AE_ENABLE_PING;
         path->received = Clock::now();
@@ -718,11 +1082,11 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       }
       return;
     }
-    auto message = path->session->Unprotect(*packet);
+    auto message = path->session->Unprotect(packet);
     if (!message) {
       // An exact replay of the final handshake flight only resends its cached
       // confirmation; it never re-enters identity or application processing.
-      auto response = path->session->Receive(*packet);
+      auto response = path->session->Receive(packet);
       if (response) {
         SendPacket(*path, *response);
       }
@@ -755,18 +1119,35 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         }
 #  endif
       }
+    } else if (message->method == PeerSessionMethod::kPreferUdp) {
+#  if AE_SUPPORT_TCP
+      bool consent{};
+      if (path->tcp && PeerDecode(message->body, consent)) {
+        path->remote_consent = consent;
+      }
+#  endif
     } else if (message->method == PeerSessionMethod::kData) {
       ++path->view.statistics.received_messages;
       path->view.statistics.received_bytes += message->body.size();
       poll_busy = true;
       auto uid = path->view.uid;
-      messages.Emit(uid, message->body, path->route);
+      auto view = path->view;
+      path_messages.Emit(uid, message->body, view);
+      if (!stopped) {
+        messages.Emit(uid, message->body, view.route);
+      }
     }
   }
 #  if AE_ENABLE_PING
   void OnProbe(Path& path, Ping::PingResult const& result) {
     path.ping_blocker.Reset();
     if (auto* error = std::get_if<Error<int>>(&result)) {
+      if (path.probe_blocked) {
+        // A full local write queue never put this probe on the path.
+        path.next_ping = Now() + std::chrono::milliseconds{10};
+        connectivity.ReportPeerServiceTime(path.schedule_id, path.next_ping);
+        return;
+      }
       ++path.view.statistics.probes_lost;
       path.probe_timed_out = true;
       ProbeOutcome(path, true);
@@ -824,8 +1205,17 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     path.view.connected = Connected(path);
     auto policy = keep_backups.find(path.view.uid);
     auto* best = Best(path.view.uid);
+    bool measuring_alternative = !path.view.statistics.probes_received;
+#    if AE_SUPPORT_TCP
+    if (best && best->view.protocol != path.view.protocol) {
+      // Measure UDP while TCP serves data. Keep a reciprocal TCP session
+      // serviceable until both peers' live route constraints permit retirement.
+      measuring_alternative |= path.view.protocol == Protocol::kUdp ||
+                               !path.consent_sent || !path.remote_consent;
+    }
+#    endif
     if (policy != keep_backups.end() && !policy->second && best &&
-        best != &path) {
+        best != &path && !measuring_alternative) {
       connectivity.RemovePeerServiceTime(path.schedule_id);
       return;
     }
@@ -844,6 +1234,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     path.ping_result.Reset();
     path.ping.reset();
     path.probe_timed_out = false;
+    path.probe_blocked = false;
     path.selected_rtt =
         path.rtts.empty()
             ? std::chrono::duration_cast<Duration>(Clock::now() - path.created)
@@ -857,7 +1248,10 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
               PeerSessionMethod::kPing,
               PeerEncode(number, RxTimingConf{interval, window},
                          settings.services));
-          if (!packet || !SendPacket(path, *packet)) {
+          auto outcome =
+              packet ? TrySendPacket(path, *packet) : PeerSendResult::kError;
+          if (outcome != PeerSendResult::kSent) {
+            path.probe_blocked = outcome == PeerSendResult::kBlocked;
             return false;
           }
           ++path.view.statistics.probes_sent;
@@ -909,12 +1303,15 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     }
 #  endif
 
-#  if AE_SUPPORT_DIRECT_IP
-    if (now - direct_attempt > std::chrono::seconds{2}) {
+    if (dial_due || now - direct_attempt > std::chrono::seconds{2}) {
+      dial_due = false;
       direct_attempt = now;
-      for (auto const& peer : settings.direct_peers) {
-        Connect(peer.endpoint, peer.uid, PeerRoute::kDirectIp);
-      }
+      DialCandidates();
+    }
+#  if AE_SUPPORT_TCP
+    PollTcp();
+    if (stopped) {
+      return;
     }
 #  endif
     for (std::size_t index = 0; index < sockets.size(); ++index) {
@@ -946,11 +1343,43 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     });
     changed |= expired != 0;
     for (auto& path : paths) {
+#  if AE_SUPPORT_TCP
+      if (path->tcp) {
+        if (path->tcp->failed() || path->tcp->retiring() || path->hard_failed) {
+          continue;
+        }
+        bool consent = path->view.authenticated &&
+                       CanRetireTcp(path->view.uid, path->route);
+        if (consent != path->consent_sent) {
+          auto message = path->session->Protect(PeerSessionMethod::kPreferUdp,
+                                                PeerEncode(consent));
+          if (message && SendPacket(*path, *message)) {
+            path->consent_sent = consent;
+          }
+        }
+        if (consent && path->consent_sent && path->remote_consent) {
+          if (path->udp_proven == Time{}) {
+            path->udp_proven = now;
+          }
+          // Keep a brief overlap for return receipts. FIN follows every
+          // complete accepted frame, including the unwritten tail of a partial
+          // send.
+          if (now - path->udp_proven >= std::chrono::milliseconds{500}) {
+            path->tcp->Retire();
+            changed = true;
+            continue;
+          }
+        } else {
+          path->udp_proven = {};
+        }
+      }
+#  endif
       if (!path->session->ready()) {
         if (!path->punch_started) {
           continue;
         }
-        if (now - path->sent > std::chrono::milliseconds{250} &&
+        if (path->view.protocol == Protocol::kUdp &&
+            now - path->sent > std::chrono::milliseconds{250} &&
             !path->flight.empty() && path->attempts < 20) {
           RetryFlight(*path);
           path->sent = now;
@@ -965,7 +1394,18 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
 #  endif
     }
     auto removed = std::erase_if(paths, [&](auto const& path) {
+#  if AE_SUPPORT_TCP
+      if (path->tcp && path->tcp->retiring() && path->tcp->pending_write() &&
+          !path->tcp->failed() && !path->hard_failed) {
+        return false;
+      }
+#  endif
       bool remove =
+#  if AE_SUPPORT_TCP
+          (path->tcp && (path->tcp->failed() || path->hard_failed ||
+                         (path->tcp->retiring() && path->udp_proven != Time{} &&
+                          now - path->udp_proven > std::chrono::seconds{6}))) ||
+#  endif
           path->session->failed() ||
           (!path->session->ready() &&
            now - path->created > (path->punch_started
@@ -987,6 +1427,20 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       Publish();
     }
   }
+  PeerSendResult SendData(Path& path, DataBuffer const& data) {
+    auto packet = path.session->Protect(PeerSessionMethod::kData, data);
+    auto outcome =
+        packet ? TrySendPacket(path, *packet) : PeerSendResult::kError;
+    if (outcome == PeerSendResult::kSent) {
+      ++path.view.statistics.sent_messages;
+      path.view.statistics.sent_bytes += data.size();
+    } else if (outcome == PeerSendResult::kError) {
+      path.hard_failed = true;
+      path.view.connected = false;
+      Publish();
+    }
+    return outcome;
+  }
   AeContext context;
   PeerIdentity& identity;
   PeerSettings settings;
@@ -996,18 +1450,27 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   Uid instance{RandomPeerToken()};
   PeerRegistry registry;
   Event<void(Uid const&, DataBuffer const&, PeerRoute)> messages;
+  Event<void(Uid const&, DataBuffer const&, PeerPath const&)> path_messages;
   Event<void(Uid const&, PeerDatagram const&)> rendezvous_datagrams;
   std::vector<std::unique_ptr<PeerUdp>> sockets;
   std::vector<Uid> socket_ids;
   std::vector<PunchLane> socket_lanes;
+  std::vector<bool> required_pins;
   std::unique_ptr<PeerUdp> discovery;
+#  if AE_SUPPORT_TCP
+  std::vector<std::unique_ptr<PeerTcp>> listeners;
+  std::vector<IncomingTcp> incoming_tcp;
+#  endif
   std::vector<std::unique_ptr<Path>> paths;
   std::vector<PeerPath> retired;
   std::map<Uid, bool> keep_backups;
-  std::map<std::pair<Address, std::uint16_t>, Uid> known_endpoints;
+  std::map<Uid, std::uint8_t> tcp_policies;
+  std::map<Uid, Uid> known_instances;
   std::map<std::tuple<Uid, Address, std::uint16_t>, Time> candidate_seen;
   Time announcement{};
   Time direct_attempt{};
+  std::size_t dial_cursor{};
+  bool dial_due{true};
   Time interface_scan{Clock::now()};
   TaskSubscription tick;
   bool stopped{};
@@ -1028,6 +1491,15 @@ void PeerTransport::SetKeepBackupChannels(Uid const& peer, bool enabled) {
     impl_->keep_backups[peer] = false;
   }
 }
+void PeerTransport::SetTcpRoutePolicies(Uid const& peer,
+                                        std::uint8_t policies) {
+  if (policies) {
+    impl_->tcp_policies[peer] = policies;
+  } else {
+    impl_->tcp_policies.erase(peer);
+  }
+  impl_->dial_due = true;
+}
 void PeerTransport::Connect(DirectPeer const& peer) {
 #  if AE_SUPPORT_DIRECT_IP
 
@@ -1036,7 +1508,16 @@ void PeerTransport::Connect(DirectPeer const& peer) {
     throw std::invalid_argument(
         "Direct peer requires a UID and an IPv4 endpoint");
   }
-  impl_->Connect(peer.endpoint, peer.uid, PeerRoute::kDirectIp);
+  auto& peers = impl_->settings.direct_peers;
+  auto known = std::find_if(peers.begin(), peers.end(), [&](auto const& p) {
+    return p.uid == peer.uid &&
+           peer_transport_internal::SameEndpoint(p.endpoint, peer.endpoint);
+  });
+  if (known == peers.end()) {
+    peers.push_back(peer);
+  }
+  // Keep a manual connection request across link loss and interface changes.
+  impl_->dial_due = true;
 
 #  else
   static_cast<void>(peer);
@@ -1045,8 +1526,12 @@ void PeerTransport::Connect(DirectPeer const& peer) {
 }
 bool PeerTransport::Send(Uid const& uid, DataBuffer const& data, bool lan,
                          bool direct_ip, PeerRoute* selected_route,
-                         bool hole_punching) {
+                         bool hole_punching, PeerPath* sent_path, bool udp_only,
+                         PeerSendResult* result) {
   auto impl = impl_;
+  if (result) {
+    *result = PeerSendResult::kError;
+  }
   std::array<Impl::Path*, 64> attempted{};
   std::size_t attempted_count{};
   // Backpressure tries another ready path without changing presence.
@@ -1054,7 +1539,8 @@ bool PeerTransport::Send(Uid const& uid, DataBuffer const& data, bool lan,
   for (std::size_t i = 0; i < impl->paths.size() && !impl->stopped; ++i) {
     auto* path = impl->Best(
         uid, lan, direct_ip, hole_punching,
-        std::span<Impl::Path* const>{attempted.data(), attempted_count});
+        std::span<Impl::Path* const>{attempted.data(), attempted_count},
+        udp_only);
     if (!path) {
       return false;
     }
@@ -1062,26 +1548,42 @@ bool PeerTransport::Send(Uid const& uid, DataBuffer const& data, bool lan,
       return false;
     }
     attempted[attempted_count++] = path;
-    auto packet = path->session->Protect(PeerSessionMethod::kData, data);
-    if (!packet) {
-      return false;
-    }
-    auto outcome = impl->TrySendPacket(*path, *packet);
+    auto const outcome = impl->SendData(*path, data);
     if (outcome == PeerSendResult::kSent) {
+      if (result) {
+        *result = outcome;
+      }
       if (selected_route) {
         *selected_route = path->route;
       }
-      ++path->view.statistics.sent_messages;
-      path->view.statistics.sent_bytes += data.size();
+      if (sent_path) {
+        *sent_path = path->view;
+      }
       return true;
     }
-    if (outcome == PeerSendResult::kBlocked ||
-        outcome == PeerSendResult::kTooLarge) {
+    if (result && (outcome == PeerSendResult::kBlocked ||
+                   (outcome == PeerSendResult::kTooLarge &&
+                    *result != PeerSendResult::kBlocked))) {
+      *result = outcome;
+    }
+  }
+  return false;
+}
+bool PeerTransport::SendOnPath(Uid const& uid, Uid const& session,
+                               DataBuffer const& data) {
+  auto impl = impl_;
+  for (auto const& path : impl->paths) {
+    // A freshly authenticated ingress can carry its receipt before our first
+    // scheduled Pong. The session identity and cipher still have to match.
+#  if AE_SUPPORT_TCP
+    if (path->tcp && path->tcp->retiring()) {
       continue;
     }
-    path->hard_failed = true;
-    path->view.connected = false;
-    impl->Publish();
+#  endif
+    if (path->view.authenticated && !path->hard_failed &&
+        path->view.uid == uid && path->view.session == session) {
+      return impl->SendData(*path, data) == PeerSendResult::kSent;
+    }
   }
   return false;
 }
@@ -1099,17 +1601,37 @@ Event<void(Uid const&, DataBuffer const&, PeerRoute)> const&
 PeerTransport::message_event() const {
   return impl_->messages;
 }
+Event<void(Uid const&, DataBuffer const&, PeerPath const&)> const&
+PeerTransport::path_message_event() const {
+  return impl_->path_messages;
+}
 Event<void()> const& PeerTransport::changed_event() const {
   return impl_->registry.changed_event();
 }
 std::vector<AddressPort> PeerTransport::listen_endpoints() const {
   std::vector<AddressPort> result;
-  for (std::size_t index = 0; index < impl_->sockets.size(); ++index) {
-    auto const& socket = impl_->sockets[index];
-    if (!socket || impl_->socket_lanes[index] != PunchLane::kStandard) {
+  for (auto const& listener : listen_interfaces()) {
+    result.push_back(listener.endpoint);
+  }
+  return result;
+}
+std::vector<PeerListenEndpoint> PeerTransport::listen_interfaces() const {
+  std::vector<PeerListenEndpoint> result;
+  for (std::size_t i = 0; i < impl_->sockets.size(); ++i) {
+    auto const& socket = impl_->sockets[i];
+    if (!socket || impl_->socket_lanes[i] != PunchLane::kStandard) {
       continue;
     }
-    result.push_back({socket->local(), socket->port()});
+    PeerListenEndpoint endpoint{{socket->local(), socket->port()},
+                                socket->interface_index(),
+                                socket->interface_pinned()};
+#  if AE_SUPPORT_TCP
+    if (impl_->listeners[i]) {
+      endpoint.tcp_listener = true;
+      endpoint.tcp_interface_pinned = impl_->listeners[i]->interface_pinned();
+    }
+#  endif
+    result.push_back(std::move(endpoint));
   }
   return result;
 }
@@ -1119,10 +1641,10 @@ std::vector<PunchSocket> PeerTransport::punch_sockets() const {
   std::vector<PunchSocket> result;
   for (std::size_t i = 0; i < impl_->sockets.size(); ++i) {
     if (impl_->sockets[i]) {
-      result.push_back(
-          {impl_->socket_ids[i],
-           impl_->socket_lanes[i],
-           {impl_->sockets[i]->local(), impl_->sockets[i]->port()}});
+      result.push_back({impl_->socket_ids[i],
+                        impl_->socket_lanes[i],
+                        {impl_->sockets[i]->local(), impl_->sockets[i]->port()},
+                        impl_->sockets[i]->interface_index()});
     }
   }
   return result;
@@ -1168,9 +1690,10 @@ bool PeerTransport::NeedsHolePunch(Uid const& uid) const {
     return false;
   }
   auto policy = impl_->keep_backups.find(uid);
+  auto* best = impl_->Best(uid);
   return !impl_->Best(uid, false, false, true) &&
-         (policy == impl_->keep_backups.end() || policy->second ||
-          !impl_->Best(uid));
+         (policy == impl_->keep_backups.end() || policy->second || !best ||
+          best->view.protocol == Protocol::kTcp);
 
 #  else
   static_cast<void>(uid);

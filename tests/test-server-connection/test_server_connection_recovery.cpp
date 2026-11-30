@@ -59,10 +59,10 @@ struct ServerConnectionTestAccess {
     return n;
   }
   static bool SelectActionFinished(ServerConnection const& c) {
-    return !c.channel_select_action_ || c.channel_select_action_->is_finished();
+    return !c.primary_.build || c.primary_.build->is_finished();
   }
   static bool SelectActionFinishedFlag(ServerConnection const& c) {
-    return c.channel_select_action_ && c.channel_select_action_->is_finished();
+    return c.primary_.build && c.primary_.build->is_finished();
   }
 };
 
