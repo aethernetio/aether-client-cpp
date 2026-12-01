@@ -45,8 +45,18 @@ struct SafeStreamConfig {
   std::size_t ack_batch_bytes{};
   // Capacity of each buffer. The window must be smaller than half of it.
   std::size_t buffer_capacity{AE_SAFE_STREAM_CAPACITY};
+  // Application writes each own two events until their cumulative ACK.
+  // Zero retains the legacy unbounded write-action policy.
+  std::size_t max_pending_writes{};
 
   std::size_t CheckedBufferCapacity() const;
+
+  // Prepare ACK timing and a bandwidth-delay window for an adaptive UDP
+  // stream. The target is also the AdaptiveDatagramStream latency goal;
+  // retransmissions can take longer.
+  static SafeStreamConfig ForAdaptiveTransport(
+      Duration latency_target, std::uint64_t max_rate_bytes_per_second,
+      std::size_t max_packet_size);
 };
 
 }  // namespace ae

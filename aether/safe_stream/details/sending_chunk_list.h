@@ -44,7 +44,11 @@ class SendingChunkList {
    * of the list. Otherwise, it will be moved to the end of the list and
    * updated.
    */
-  Chunk& Register(IndexRangeType chunk_range, TimePoint send_time) {
+  Chunk& Register(IndexRangeType chunk_range, TimePoint send_time,
+                  bool retransmitting = true) {
+    if (!retransmitting) {
+      return chunks_.emplace_back(Chunk{chunk_range, send_time, 0});
+    }
     auto old_it = std::find_if(
         std::begin(chunks_), std::end(chunks_),
         [&](auto const& c) { return c.range.left == chunk_range.left; });
@@ -76,6 +80,13 @@ class SendingChunkList {
       }
     }
     return nullptr;
+  }
+
+  Chunk const* Containing(Index index) const {
+    auto it = std::find_if(chunks_.rbegin(), chunks_.rend(), [&](auto const& chunk) {
+      return Distance(chunk.range.left, index) <= chunk.range.distance();
+    });
+    return it == chunks_.rend() ? nullptr : &*it;
   }
 
   Chunk& front() { return chunks_.front(); }

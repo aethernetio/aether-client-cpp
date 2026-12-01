@@ -358,6 +358,9 @@ void test_SendActionRequestRepeat() {
   TEST_ASSERT(send_data_push.send_data.has_value());
   TEST_ASSERT_EQUAL(0, send_data_push.send_data->data_message.delta_offset);
   TEST_ASSERT_EQUAL(1, send_data_push.send_data->data_message.repeat_count);
+  send_data_push.send_data.reset();
+  ctx.Update(Now());
+  TEST_ASSERT_FALSE(send_data_push.send_data.has_value());
 }
 
 void test_SendActionWindowSizeLimit() {
