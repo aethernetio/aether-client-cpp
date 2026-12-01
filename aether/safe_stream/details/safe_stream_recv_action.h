@@ -189,12 +189,12 @@ class SafeStreamRecvAction {
     if (chunks_->empty()) {
       return;
     }
-    auto recv_range = chunks_->ReceiveChunk();
-    if (recv_range.IsEmpty()) {
+    if (!chunks_->HasContiguousData()) {
       // no continuous range to emit, enqueue missing and wait for repeat
       EnqueueMissing();
       return;
     }
+    auto recv_range = chunks_->ReceiveChunk();
     auto res = buffer_.Read(recv_range.left, recv_range.distance() + 1);
     if (res) {
       auto const& dspan = res.value();

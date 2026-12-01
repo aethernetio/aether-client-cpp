@@ -30,8 +30,15 @@ namespace {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
 SafeStreamConfig AdaptiveTransportConfig(SafeStreamConfig config) {
   config.wait_for_writable_transport = true;
-  config.minimum_ack_timeout =
-      std::max(config.minimum_ack_timeout, Duration{1s});
+  if (config.minimum_ack_timeout == Duration::zero()) {
+    config.minimum_ack_timeout = 1s;
+  }
+  return config;
+}
+
+adaptive_datagram::Config WithLatencyTarget(adaptive_datagram::Config config,
+                                            Duration target) {
+  config.latency_target = target;
   return config;
 }
 #endif
@@ -64,6 +71,18 @@ P2pSafeStream::P2pSafeStream(AeContext const& ae_context,
                     std::make_shared<P2pAdaptiveDatagramStream>(
                         ae_context, client, std::move(destination),
                         std::move(handle), std::move(datagram_config))} {}
+
+P2pSafeStream::P2pSafeStream(AeContext const& ae_context, Duration latency_target,
+                           adaptive_datagram::Config datagram_config,
+                           Ptr<Client> const& client, Uid destination,
+                           P2pPortHandle handle)
+    : P2pSafeStream{ae_context,
+                    SafeStreamConfig::ForAdaptiveTransport(
+                        latency_target, datagram_config.max_rate_bytes_per_second,
+                        std::max<std::size_t>(16 * 1024,
+                                              datagram_config.max_datagram_size)),
+                    WithLatencyTarget(datagram_config, latency_target), client,
+                    std::move(destination), std::move(handle)} {}
 #endif
 P2pSafeStream::~P2pSafeStream() = default;
 
@@ -80,6 +99,7 @@ StreamInfo P2pSafeStream::stream_info() const {
   } else {
     info.max_element_size -= overhead;
   }
+  info.rec_element_size = std::min(info.rec_element_size, info.max_element_size);
   return info;
 }
 

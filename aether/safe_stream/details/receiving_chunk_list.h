@@ -100,6 +100,10 @@ class ReceiveChunkList {
     return range;
   }
 
+  bool HasContiguousData() const {
+    return !ranges_.empty() && ranges_.front().left == buffer_begin_;
+  }
+
   void Acknowledge(IndexType to) {
     // remove chunks that are before or equal to `to`
     std::erase_if(chunks_, [&](auto const& c) {

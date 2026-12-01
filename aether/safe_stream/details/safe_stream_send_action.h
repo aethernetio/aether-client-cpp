@@ -18,6 +18,7 @@
 #define AETHER_SAFE_STREAM_DETAILS_SAFE_STREAM_SEND_ACTION_H_
 
 #include <cstdlib>
+#include <optional>
 
 #include "aether/ae_context.h"
 #include "aether/common.h"
@@ -87,6 +88,8 @@ class SafeStreamSendAction {
 
   AE_CLASS_NO_COPY_MOVE(SafeStreamSendAction)
 
+  std::size_t buffered_bytes() const { return sending_buffer_.size(); }
+
   Result<IndexRangeType, int> SendData(std::span<std::uint8_t const> data) {
     AETHER_TELED_DEBUG("Send data size {}", data.size());
     auto res = sending_buffer_.Push(data);
@@ -137,7 +140,7 @@ class SafeStreamSendAction {
     if (IndexComparable{last_sent_, sending_buffer_.begin()} <= confirm_index) {
       last_sent_ = confirm_index + 1;
     }
-    delegate_->WriteAcknowledged(sending_buffer_.begin(), confirm_index);
+    auto const begin = sending_buffer_.begin();
     sending_buffer_.Erase(confirm_index + 1);
     sending_chunks_.RemoveUpTo(confirm_index);
     sending_chunks_.set_buffer_begin(sending_buffer_.begin());
@@ -146,6 +149,7 @@ class SafeStreamSendAction {
     // re-enqueu repeat timer for next waiting chunks
     repeat_timer_.Reset();
     EnqueueRepeatTimeout();
+    delegate_->WriteAcknowledged(begin, confirm_index);
     return true;
   }
 
@@ -161,8 +165,7 @@ class SafeStreamSendAction {
                            request_index);
       return;
     }
-    last_sent_ = request_index;
-    EnqueueSend();
+    RetryChunkAt(request_index);
   }
 
   void SetMaxPayload(std::size_t max_payload_size) {
@@ -219,29 +222,38 @@ class SafeStreamSendAction {
       return;
     }
     AETHER_TELED_DEBUG("Wait ack timeout, repeat offset {}", range.left);
-    // if the range was partially acknowledged, repeat from the
-    // beginning
-    if (sending_buffer_.begin().Distance(range.left) > window_size_) {
-      last_sent_ = sending_buffer_.begin();
-    } else {
-      last_sent_ = range.left;
+    auto const begin = sending_buffer_.begin();
+    RetryChunkAt(Distance(range.left, begin) <= range.distance() ? begin
+                                                                : range.left);
+  }
+
+  void RetryChunkAt(IndexType index) {
+    auto const begin = sending_buffer_.begin();
+    auto const outstanding = Distance(begin, last_sent_);
+    if (Distance(begin, index) >= outstanding) {
+      return;
+    }
+    auto const* chunk = sending_chunks_.Containing(index);
+    if (chunk == nullptr) {
+      return;
+    }
+    auto const start = Distance(begin, chunk->range.left) < outstanding
+                           ? chunk->range.left
+                           : begin;
+    if (!retry_ || Distance(begin, start) <= Distance(begin, retry_->left)) {
+      retry_ = IndexRangeType{start, chunk->range.right};
     }
     EnqueueSend();
   }
 
-  Result<typename CircularBufferImpl::DSpan, int> GetNextChunk() {
-    auto on_the_go_data_size = Distance(sending_buffer_.begin(), last_sent_);
-    if (on_the_go_data_size >= window_size_) {
-      return Error{0};
-    }
-    auto payload_size =
-        std::min(max_payload_size_, window_size_ - on_the_go_data_size);
+  Result<typename CircularBufferImpl::DSpan, int> GetNextChunk(
+      IndexType start, std::size_t payload_size) {
     if (payload_size == 0) {
       return Error{0};
     }
 
     // read payload_size
-    auto read_res = sending_buffer_.Read(last_sent_, payload_size);
+    auto read_res = sending_buffer_.Read(start, payload_size);
     if (read_res) {
       return Ok{read_res.value()};
     }
@@ -259,8 +271,9 @@ class SafeStreamSendAction {
                    typename SendingChunkListImpl::Chunk>,
          int>
   RegisterChunk(CircularBufferImpl::DSpan dspan, IndexRangeType chunk_range,
-                TimePoint current_time) {
-    auto& send_chunk = sending_chunks_.Register(chunk_range, current_time);
+                TimePoint current_time, bool retransmitting) {
+    auto& send_chunk =
+        sending_chunks_.Register(chunk_range, current_time, retransmitting);
 
     send_chunk.repeat_count++;
     if (send_chunk.repeat_count > max_repeat_count_) {
@@ -281,14 +294,38 @@ class SafeStreamSendAction {
     if (max_payload_size_ == 0 || !delegate_->CanPushData()) {
       return;
     }
-    auto res = GetNextChunk().Then([&](CircularBufferImpl::DSpan const& dspan) {
-      auto chunk_index_range = IndexRangeType{
-          .left = last_sent_,
-          .right = last_sent_ + dspan.size() - 1,
-      };
-      last_sent_ += dspan.size();
-
-      return RegisterChunk(dspan, chunk_index_range, current_time);
+    auto const begin = sending_buffer_.begin();
+    auto const outstanding = Distance(begin, last_sent_);
+    if (retry_ && Distance(begin, retry_->right) >= outstanding) {
+      retry_.reset();
+    }
+    if (retry_ && Distance(begin, retry_->left) >= outstanding) {
+      retry_->left = begin;
+    }
+    bool const retransmitting = retry_.has_value();
+    auto const start = retry_ ? retry_->left : last_sent_;
+    auto const length =
+        retry_ ? retry_->distance() + 1
+               : window_size_ - std::min(window_size_, outstanding);
+    auto failed_end = last_sent_ - 1;
+    auto res = GetNextChunk(start, std::min(max_payload_size_, length))
+                   .Then([&](CircularBufferImpl::DSpan const& dspan) {
+      auto const next = start + dspan.size();
+      if (retry_) {
+        // A path can shrink its maximum datagram size while an earlier chunk
+        // is in flight. Finish splitting this retry within the original span.
+        if (next == retry_->right + 1) {
+          retry_.reset();
+        } else {
+          retry_->left = next;
+        }
+        repeat_timer_.Reset();
+      } else {
+        last_sent_ = next;
+      }
+      failed_end = next - 1;
+      return RegisterChunk(dspan, {start, failed_end}, current_time,
+                           retransmitting);
     });
     if (!res) {
       AETHER_TELED_DEBUG("Send chunk error {}", res.error());
@@ -296,7 +333,7 @@ class SafeStreamSendAction {
       if (res.error() != 0) {
         AETHER_TELED_ERROR("Chunk send error!");
         // reject to send all chunks before the failed one
-        RejectSend(last_sent_ - 1);
+        RejectSend(failed_end);
       }
       return;
     }
@@ -313,21 +350,8 @@ class SafeStreamSendAction {
         PushData(dspan, send_chunk.range.left, send_chunk.repeat_count - 1)
             .status_event()
             .Subscribe([this, range{send_chunk.range}](auto status) {
-              switch (status) {
-                case WriteAction::Status::kSuccess:
-                  break;
-                case WriteAction::Status::kFail:
-                case WriteAction::Status::kStop:
-                  // if send failed, repeat
-                  if (IndexRangeType{sending_buffer_.begin(),
-                                     sending_buffer_.end()}
-                          .InRange(range.left, sending_buffer_.begin()) &&
-                      IndexComparable{last_sent_, sending_buffer_.begin()} >
-                          range.left) {
-                    last_sent_ = range.left;
-                  }
-                  EnqueueSend();
-                  break;
+              if (status != WriteAction::Status::kSuccess) {
+                RetryChunkAt(range.left);
               }
             });
     // enqueue next chunk send and setup repeat timeout
@@ -340,9 +364,10 @@ class SafeStreamSendAction {
     delegate_->WriteFailed(sending_buffer_.begin(), end_index);
 
     sending_buffer_.Erase(end_index + 1);
-    sending_chunks_.RemoveUpTo(end_index);
+    sending_chunks_.RemoveUpTo(last_sent_ - 1);
     sending_chunks_.set_buffer_begin(sending_buffer_.begin());
     last_sent_ = sending_buffer_.begin();
+    retry_.reset();
     // try sending next
     EnqueueSend();
   }
@@ -382,7 +407,8 @@ class SafeStreamSendAction {
 
   CircularBufferImpl sending_buffer_;
   SendingChunkListImpl sending_chunks_;
-  IndexType last_sent_;  //< last index for last sent data
+  IndexType last_sent_;  // First unsent byte, independent of retransmits.
+  std::optional<IndexRangeType> retry_;
   bool init_state_{true};
 
   MultiSubscription sending_data_subs_;

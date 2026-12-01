@@ -185,6 +185,36 @@ void test_SafeStreamWaitsForCarrierBackpressure() {
   TEST_ASSERT_TRUE(writes > 0);
 }
 
+void test_AdaptiveSafeStreamRestoresWriteCreditAfterSingleByteAck() {
+  TestContext ctx;
+  MockWriteStream carrier{ctx, 120};
+  auto config = SafeStreamConfig::ForAdaptiveTransport(200ms, 2000000, 128);
+  TEST_ASSERT_EQUAL_UINT(800000, config.window_size);
+  config.max_pending_writes = 1;
+  SafeStream safe{ctx, config};
+  safe.LinkOut(carrier);
+  Subscription echo = carrier.on_write_event().Subscribe(
+      [&](DataBuffer& data) { carrier.WriteOut(data); });
+  DataBuffer received;
+  Subscription data = safe.out_data_event().Subscribe(
+      [&](DataBuffer const& bytes) { received = bytes; });
+  TEST_ASSERT_TRUE(safe.stream_info().is_writable);
+  bool acknowledged{};
+  auto& action = safe.Write({37});
+  Subscription status = action.status_event().Subscribe([&](auto result) {
+    acknowledged = result == WriteAction::Status::kSuccess;
+  });
+  TEST_ASSERT_FALSE(safe.stream_info().is_writable);
+  auto time = Now();
+  for (unsigned i = 0; i != 32 && !acknowledged; ++i) {
+    ctx.Update(time += 1ms);
+  }
+  TEST_ASSERT_TRUE(acknowledged);
+  TEST_ASSERT_TRUE(safe.stream_info().is_writable);
+  TEST_ASSERT_EQUAL_UINT(1, received.size());
+  TEST_ASSERT_EQUAL_UINT(37, received.front());
+}
+
 }  // namespace ae::test_safe_stream
 
 int test_safe_stream() {
@@ -193,5 +223,7 @@ int test_safe_stream() {
   RUN_TEST(ae::test_safe_stream::test_SafeStreamPacketLoss);
   RUN_TEST(ae::test_safe_stream::test_SafeStreamStopBeforeTransmission);
   RUN_TEST(ae::test_safe_stream::test_SafeStreamWaitsForCarrierBackpressure);
+  RUN_TEST(ae::test_safe_stream::
+               test_AdaptiveSafeStreamRestoresWriteCreditAfterSingleByteAck);
   return UNITY_END();
 }

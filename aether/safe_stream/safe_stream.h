@@ -17,6 +17,8 @@
 #ifndef AETHER_STREAM_API_SAFE_STREAM_H_
 #define AETHER_STREAM_API_SAFE_STREAM_H_
 
+#include <deque>
+
 #include "aether/actions/action_context.h"
 #include "aether/common.h"
 #include "aether/config.h"
@@ -123,17 +125,22 @@ class SafeStream final : public ByteStream,
   AE_CLASS_NO_COPY_MOVE(SafeStream);
 
   WriteAction& Write(DataBuffer&& data) override {  // NOLINT(*param-not-moved)
+    if (config_.max_pending_writes != 0 &&
+        (sswas_.size() >= config_.max_pending_writes ||
+         data.size() > config_.max_packet_size)) {
+      return RejectWrite();
+    }
     auto res = sender_.SendData(std::span{data});
     if (!res) {
-      if (!failed_write_ || failed_write_->is_finished()) {
-        failed_write_.emplace(ae_context_);
-      }
-      return *failed_write_;
+      return RejectWrite();
     }
     // TODO: make without allocation
     auto& ref = sswas_.emplace_back(std::make_pair(
         res.value().right,
         std::make_unique<SSWriteAction>(ae_context_, res.value(), *this)));
+    if (!HasWriteCredit()) {
+      ScheduleCreditUpdate();
+    }
     return *ref.second;
   }
 
@@ -142,6 +149,7 @@ class SafeStream final : public ByteStream,
     if (config_.wait_for_writable_transport) {
       info.is_writable = out_ != nullptr && out_->stream_info().is_writable;
     }
+    info.is_writable = info.is_writable && HasWriteCredit();
     return info;
   }
 
@@ -205,6 +213,25 @@ class SafeStream final : public ByteStream,
   void StopWrite(IndexRangeType index_range) { sender_.Stop(index_range); }
 
  private:
+  WriteAction& RejectWrite() {
+    if (!failed_write_ || failed_write_->is_finished()) {
+      failed_write_.emplace(ae_context_);
+    }
+    return *failed_write_;
+  }
+
+  bool HasWriteCredit() const {
+    return config_.max_pending_writes == 0 ||
+           (sswas_.size() < config_.max_pending_writes &&
+            config_.max_packet_size <
+                config_.buffer_capacity - sender_.buffered_bytes());
+  }
+
+  void ScheduleCreditUpdate() {
+    ae_context_.scheduler().TaskIfAbsent(credit_update_,
+                                        [this] { stream_update_event_.Emit(); });
+  }
+
   void WriteOut(DataBuffer const& data) { out_data_event_.Emit(data); }
   void OnStreamUpdate() {
     AETHER_TELED_DEBUG("Safe stream update");
@@ -217,7 +244,9 @@ class SafeStream final : public ByteStream,
     stream_info_.is_writable = out_info.is_writable;
     stream_info_.is_reliable =
         true;  // safe stream here to make stream reliable
-    stream_info_.rec_element_size = out_info.rec_element_size;
+    stream_info_.rec_element_size = config_.max_pending_writes != 0
+                                        ? config_.max_packet_size
+                                        : out_info.rec_element_size;
     stream_info_.max_element_size = config_.max_packet_size;
 
     auto const wire_size =
@@ -236,33 +265,36 @@ class SafeStream final : public ByteStream,
   }
 
   void WriteAcknowledged(IndexType buffer_begin, IndexType ack_index) override {
-    for (auto& [index, sswa] : sswas_) {
-      if (IndexComparable{index, buffer_begin} <= ack_index) {
-        sswa->Acknowledge();
-      }
+    bool const notify = config_.max_pending_writes != 0 &&
+        (sswas_.size() == config_.max_pending_writes ||
+         sender_.buffered_bytes() + Distance(buffer_begin, ack_index) + 1 >=
+             config_.buffer_capacity - config_.max_packet_size);
+    // Applications append writes in byte order. Cumulative ACKs complete
+    // a prefix, so the cost depends on writes released, not all in flight.
+    CompleteWrites(buffer_begin, ack_index, &SSWriteAction::Acknowledge);
+    if (notify && HasWriteCredit()) {
+      ScheduleCreditUpdate();
     }
-    std::erase_if(sswas_,
-                  [](auto const& e) { return e.second->is_finished(); });
   }
 
   void WriteStopped(IndexType buffer_begin, IndexType stop_index) override {
-    for (auto& [index, sswa] : sswas_) {
-      if (IndexComparable{index, buffer_begin} <= stop_index) {
-        sswa->Stopped();
-      }
-    }
-    std::erase_if(sswas_,
-                  [](auto const& e) { return e.second->is_finished(); });
+    CompleteWrites(buffer_begin, stop_index, &SSWriteAction::Stopped);
+    ScheduleCreditUpdate();
   }
 
   void WriteFailed(IndexType buffer_begin, IndexType failed_index) override {
-    for (auto& [index, sswa] : sswas_) {
-      if (IndexComparable{index, buffer_begin} <= failed_index) {
-        sswa->Rejected();
-      }
+    CompleteWrites(buffer_begin, failed_index, &SSWriteAction::Rejected);
+    ScheduleCreditUpdate();
+  }
+
+  void CompleteWrites(IndexType begin, IndexType through,
+                      void (SSWriteAction::*complete)() noexcept) {
+    while (!sswas_.empty() &&
+           IndexComparable{sswas_.front().first, begin} <= through) {
+      auto write = std::move(sswas_.front().second);
+      sswas_.pop_front();
+      ((*write).*complete)();
     }
-    std::erase_if(sswas_,
-                  [](auto const& e) { return e.second->is_finished(); });
   }
 
   AeContext ae_context_;
@@ -274,7 +306,8 @@ class SafeStream final : public ByteStream,
   SafeStreamRecvAction receiver_;
 
   std::optional<FailedWriteAction> failed_write_;
-  std::vector<std::pair<IndexType, std::unique_ptr<SSWriteAction>>> sswas_;
+  std::deque<std::pair<IndexType, std::unique_ptr<SSWriteAction>>> sswas_;
+  TaskSubscription credit_update_;
 
   StreamInfo stream_info_;
 };

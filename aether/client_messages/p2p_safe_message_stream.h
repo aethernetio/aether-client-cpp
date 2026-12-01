@@ -48,6 +48,12 @@ class P2pSafeStream final : public ByteIStream {
                 adaptive_datagram::Config datagram_config,
                 Ptr<Client> const& client, Uid destination,
                 P2pPortHandle handle);
+  // Use one latency goal for the adaptive path and the reliable layer's
+  // window and timers. Message delivery remains reliable after that goal.
+  P2pSafeStream(AeContext const& ae_context, Duration latency_target,
+                adaptive_datagram::Config datagram_config,
+                Ptr<Client> const& client, Uid destination,
+                P2pPortHandle handle);
 #endif
   ~P2pSafeStream() override;
 
