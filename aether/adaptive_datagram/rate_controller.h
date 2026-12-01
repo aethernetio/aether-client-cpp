@@ -24,7 +24,6 @@
 #  include <cstdint>
 #  include <deque>
 #  include <optional>
-#  include <utility>
 
 #  include "aether/adaptive_datagram/adaptive_datagram_config.h"
 #  include "aether/clock.h"
@@ -56,6 +55,11 @@ struct RateControllerMetrics {
   // At least one sample still in W was evicted due to the memory bound. The
   // retained fraction is diagnostic only and cannot authorize a rate increase.
   bool history_limited{false};
+  // Snapshots at the last control interval. The percentile becomes available
+  // after min_samples distinct timing echoes in the last max(loss_window, 3s),
+  // capped at max_history_packets samples.
+  std::optional<Duration> percentile_latency{};
+  std::size_t percentile_latency_samples{};
 };
 
 // A clock-injected runtime controller: no Now(), sleeping, sockets, or
@@ -81,8 +85,11 @@ class RateController {
   // Live end-to-end delay feedback protects the path before an outcome matures.
   // Call only with a clock-corrected, trustworthy one-way latency sample.
   // The caller must deduplicate repeated reports of the same sample.
+  // When admission and wire submission differ, supply the measured delay
+  // from admission separately. Path delay metrics always exclude that queue.
   void ObserveLatency(Duration latency,
-                      std::optional<TimePoint> sent_at = std::nullopt);
+                      std::optional<TimePoint> sent_at = std::nullopt,
+                      std::optional<Duration> admission_latency = std::nullopt);
   void FeedbackReceived(TimePoint now, Duration rtt);
   // Unique acknowledged wire bytes divided by a measurement interval. This
   // is a lower bound on capacity when the source is application limited.
@@ -116,6 +123,8 @@ class RateController {
 
   void RefreshWindow(TimePoint now);
   void TrimHistory(TimePoint now);
+  void TrimDelaySamples(TimePoint now);
+  void RefreshPercentile(TimePoint now);
   void RefreshConstraints(Duration local_queue_age);
   void DecreaseRate(std::uint64_t divisor);
   void IncreaseRate(std::uint64_t divisor = 20);
@@ -148,7 +157,13 @@ class RateController {
   Duration last_queue_age_{0};
   Duration last_reduced_queue_age_{0};
   std::size_t window_lost_packets_{0};
-  std::deque<std::pair<TimePoint, Duration>> delay_samples_;
+  struct DelaySample {
+    TimePoint observed_at;
+    Duration path_latency;
+    Duration admission_latency;
+  };
+  std::deque<DelaySample> delay_samples_;
+  bool percentile_path_has_headroom_{false};
   std::optional<TimePoint> delivery_rate_at_;
 };
 

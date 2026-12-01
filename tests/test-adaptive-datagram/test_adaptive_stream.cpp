@@ -198,6 +198,28 @@ void test_LateDataIsNotDeliveredToApplication() {
   TEST_ASSERT_TRUE(pair.first.metrics().rtt < 200ms);
 }
 
+void test_PercentileAllowsLateTailUpToTheAdvertisedLifetime() {
+  Config config;
+  config.latency_target_percentile = 95;
+  config.min_samples = 1;
+  Pair pair{config};
+  EmulatedDatagramProfile profile;
+  profile.delay = 150ms;
+  pair.network.SetProfile(0, profile);
+  pair.first.Write(DataBuffer{9});
+  pair.Run(250);
+  TEST_ASSERT_EQUAL(1, pair.received.size());
+  TEST_ASSERT_EQUAL(1, pair.first.statistics().delivered);
+  TEST_ASSERT_TRUE(pair.first.metrics().percentile_latency >= 150ms);
+  TEST_ASSERT_TRUE(pair.first.metrics().total_lost_packets == 0);
+  profile.delay = config.DatagramLifetime() + 30ms;
+  pair.network.SetProfile(0, profile);
+  pair.first.Write(DataBuffer{10});
+  pair.Run(1000);
+  TEST_ASSERT_EQUAL(1, pair.received.size());
+  TEST_ASSERT_EQUAL(1, pair.first.statistics().late);
+}
+
 void test_LostFeedbackIsRepeatedWithoutDuplicatingPayload() {
   Config config;
   config.compact_feedback = true;
@@ -792,6 +814,7 @@ int test_adaptive_stream() {
   RUN_TEST(test_IdleStreamStartsAndResumesAtItsPreviousRate);
   RUN_TEST(test_DuplicatesAndReorderingDoNotDuplicateMessages);
   RUN_TEST(test_LateDataIsNotDeliveredToApplication);
+  RUN_TEST(test_PercentileAllowsLateTailUpToTheAdvertisedLifetime);
   RUN_TEST(test_LostFeedbackIsRepeatedWithoutDuplicatingPayload);
   RUN_TEST(test_SelectiveAckReturnsCreditWhileTheFirstPacketIsMissing);
   RUN_TEST(test_ReportedHolesDoNotExhaustSendCreditForTheWholeDeadline);

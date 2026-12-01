@@ -62,6 +62,21 @@ void test_ValidateConfiguration() {
   config.latency_target = Duration::zero();
   TEST_ASSERT_FALSE(config.Validate());
   config = Config{};
+  config.latency_target_percentile = 0;
+  TEST_ASSERT_FALSE(config.Validate());
+  config.latency_target_percentile = 101;
+  TEST_ASSERT_FALSE(config.Validate());
+  config.latency_target_percentile = 1;
+  TEST_ASSERT_TRUE(config.Validate());
+  config.latency_target_percentile = 100;
+  config.latency_target = Duration::max() - config.feedback_timeout;
+  TEST_ASSERT_TRUE(config.Validate());
+  TEST_ASSERT_TRUE(config.DatagramLifetime() == Duration::max());
+  config.latency_target += 1us;
+  TEST_ASSERT_FALSE(config.Validate());
+  config.latency_target_percentile.reset();
+  TEST_ASSERT_TRUE(config.Validate());
+  config = Config{};
   config.feedback_timeout = config.feedback_interval;
   TEST_ASSERT_FALSE(config.Validate());
   config = Config{};
@@ -227,6 +242,87 @@ void test_LatencyTargetProtectsBeforeFinalOutcome() {
   TEST_ASSERT_TRUE(tolerant_controller.rate_bytes_per_second() == 64000);
   strict_controller.Update(At(200), Duration::zero());
   TEST_ASSERT_TRUE(strict_controller.rate_bytes_per_second() == 51200);
+}
+
+void test_PercentileControlsTheSampledTailAndRecovers() {
+  Config config;
+  config.latency_target_percentile = 95;
+  RateController controller{config, At(0)};
+  controller.FeedbackReceived(At(100), 20ms);
+  for (int i = 0; i < 19; ++i) {
+    controller.ObserveLatency(10ms);
+  }
+  controller.ObserveLatency(150ms);
+  RecordBatch(controller, 100, 20);
+  TEST_ASSERT_TRUE(controller.metrics().percentile_latency_samples == 20);
+  TEST_ASSERT_TRUE(controller.metrics().percentile_latency == 10ms);
+  TEST_ASSERT_TRUE(controller.metrics().latest_latency == 150ms);
+  TEST_ASSERT_FALSE(controller.metrics().constraints_unmet);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 64000);
+
+  controller.FeedbackReceived(At(200), 20ms);
+  controller.ObserveLatency(150ms);
+  RecordBatch(controller, 200, 1);
+  TEST_ASSERT_TRUE(controller.metrics().percentile_latency == 150ms);
+  TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
+  TEST_ASSERT_TRUE(controller.metrics().total_lost_packets == 0);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
+
+  for (auto now : {300U, 400U}) {
+    controller.FeedbackReceived(At(now), 20ms);
+    for (int i = 0; i < 20; ++i) {
+      controller.ObserveLatency(10ms);
+    }
+    RecordBatch(controller, now, 20);
+  }
+  TEST_ASSERT_FALSE(controller.metrics().constraints_unmet);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > 51200);
+  controller.FeedbackReceived(At(3400), 20ms);
+  controller.Update(At(3400), Duration::zero());
+  TEST_ASSERT_FALSE(controller.metrics().percentile_latency.has_value());
+  TEST_ASSERT_TRUE(controller.metrics().percentile_latency_samples == 0);
+}
+
+void test_PercentileSeparatesProducerQueueFromPathCongestion() {
+  Config config;
+  config.latency_target_percentile = 95;
+  RateController controller{config, At(0)};
+  for (auto now : {100U, 200U}) {
+    controller.FeedbackReceived(At(now), 20ms);
+    for (int i = 0; i < 20; ++i) {
+      controller.ObserveLatency(10ms, At(now - 10), 150ms);
+    }
+    RecordBatch(controller, now, 20);
+  }
+  TEST_ASSERT_TRUE(controller.metrics().percentile_latency == 150ms);
+  TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
+  TEST_ASSERT_TRUE(controller.metrics().latest_latency == 10ms);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > 64000);
+  auto const previous = controller.rate_bytes_per_second();
+  RecordBatch(controller, 300, 0, 10);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() < previous);
+}
+
+void test_PercentileCanProbeNearOrAboveAStablePropagationFloor() {
+  for (Duration delay : {Duration{95ms}, Duration{150ms}}) {
+    Config config;
+    config.latency_target_percentile = 95;
+    RateController controller{config, At(0)};
+    for (auto now : {100U, 200U, 300U}) {
+      controller.FeedbackReceived(At(now), 20ms);
+      for (int i = 0; i < 20; ++i) {
+        controller.ObserveLatency(delay);
+      }
+      RecordBatch(controller, now, 20, 0, delay);
+      if (now == 100 && delay > config.latency_target) {
+        TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
+      }
+    }
+    TEST_ASSERT_TRUE(controller.metrics().constraints_unmet ==
+                     (delay > config.latency_target));
+    auto const previous_rate = delay > config.latency_target ? 51200U : 64000U;
+    TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > previous_rate);
+  }
 }
 
 void test_QueueGrowthIsRateLimitedByControlInterval() {
@@ -487,6 +583,12 @@ int test_rate_controller() {
       ae::test_rate_controller::test_WindowLengthChangesHistoryAndDecision);
   RUN_TEST(
       ae::test_rate_controller::test_LatencyTargetProtectsBeforeFinalOutcome);
+  RUN_TEST(ae::test_rate_controller::
+               test_PercentileControlsTheSampledTailAndRecovers);
+  RUN_TEST(ae::test_rate_controller::
+               test_PercentileSeparatesProducerQueueFromPathCongestion);
+  RUN_TEST(ae::test_rate_controller::
+               test_PercentileCanProbeNearOrAboveAStablePropagationFloor);
   RUN_TEST(
       ae::test_rate_controller::test_QueueGrowthIsRateLimitedByControlInterval);
   RUN_TEST(
