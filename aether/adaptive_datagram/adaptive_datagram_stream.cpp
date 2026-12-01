@@ -320,13 +320,16 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       return *failed;
     }
     auto const now = clock();
-    Datagram packet{{adaptive_datagram_stream_internal::Micros(now), 0,
-                     config.latency_target.count()},
-                    config.session_id, config.stream_id, ++sequence,
-                    std::move(data),
-                    static_cast<std::uint16_t>(config.max_in_flight_packets)};
-    pending.push_back(std::make_unique<PendingWrite>(
-        context, std::move(packet), now + config.latency_target));
+    auto const lifetime = config.DatagramLifetime();
+    Datagram packet{
+        {adaptive_datagram_stream_internal::Micros(now), 0, lifetime.count()},
+        config.session_id,
+        config.stream_id,
+        ++sequence,
+        std::move(data),
+        static_cast<std::uint16_t>(config.max_in_flight_packets)};
+    pending.push_back(std::make_unique<PendingWrite>(context, std::move(packet),
+                                                     now + lifetime));
     ++stats.accepted;
     Wake(now);
     return *pending.back();
@@ -508,18 +511,18 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   void Tick() {
     auto const epoch = link_epoch;
     auto const now = clock();
+    auto const lifetime = config.DatagramLifetime();
     auto const queue_was_full = Queued() >= config.max_queue_packets;
     // Reap actions only on a later scheduler turn, after their terminal event.
     pending.remove_if([](auto const& w) { return w->is_finished(); });
     for (auto& w : pending) {
       if (!w->submitted &&
           (w->cancelled ||
-           now + std::min(latest_path_latency, config.latency_target / 2) >=
-               w->deadline)) {
+           now + std::min(latest_path_latency, lifetime / 2) >= w->deadline)) {
         auto const result =
             Result{w->packet.sequence,
                    w->cancelled ? Status::kCancelled : Status::kExpired,
-                   w->packet.payload.size(), config.latency_target};
+                   w->packet.payload.size(), lifetime};
         w->submitted = true;
         Outcome(result.sequence, result.payload_bytes, result.status,
                 result.latency, now);
@@ -557,10 +560,10 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     auto const it = std::find_if(
         pending.begin(), pending.end(),
         [](auto const& w) { return !w->submitted && !w->is_finished(); });
-    auto const queue_age =
-        it == pending.end() ? Duration{0}
-                            : adaptive_datagram_stream_internal::Elapsed(
-                                  now, (*it)->deadline - config.latency_target);
+    auto const queue_age = it == pending.end()
+                               ? Duration{0}
+                               : adaptive_datagram_stream_internal::Elapsed(
+                                     now, (*it)->deadline - lifetime);
     auto const sender_active = it != pending.end() || had_flights;
     if (!sender_active) {
       measurement_saw_idle_ = true;
@@ -828,7 +831,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         auto const local_receive =
             adaptive_datagram_stream_internal::LocalPeerTime(
                 feedback.received_at_us, config.peer_clock_offset_us);
-        auto const queued = deadline - config.latency_target;
+        auto const queued = deadline - config.DatagramLifetime();
         auto const age = adaptive_datagram_stream_internal::Difference(
             local_receive,
             static_cast<std::int64_t>(
@@ -843,8 +846,15 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         f.path_latency =
             Duration{static_cast<Duration::rep>(std::clamp<std::int64_t>(
                 path_age, 0, std::numeric_limits<Duration::rep>::max()))};
-        latest_path_latency = f.path_latency;
-        controller.ObserveLatency(f.path_latency, f.sent_at);
+        // Clock correction must place reception between submission and this
+        // feedback's arrival. An impossible sample still carries a receipt.
+        if (!config.latency_target_percentile ||
+            (path_age >= 0 && age >= path_age &&
+             static_cast<std::uint64_t>(local_receive) <= now_us &&
+             age <= std::numeric_limits<Duration::rep>::max())) {
+          latest_path_latency = f.path_latency;
+          controller.ObserveLatency(f.path_latency, f.sent_at, f.latency);
+        }
       }
       ReleaseCredit(f);
       confirmed.splice(confirmed.end(), flights, current);

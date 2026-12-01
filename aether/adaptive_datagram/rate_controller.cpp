@@ -146,7 +146,8 @@ void RateController::RecordUnconfirmed(TimePoint completed_at) {
 }
 
 void RateController::ObserveLatency(Duration latency,
-                                    std::optional<TimePoint> sent_at) {
+                                    std::optional<TimePoint> sent_at,
+                                    std::optional<Duration> admission_latency) {
   if (!valid_) {
     return;
   }
@@ -158,13 +159,9 @@ void RateController::ObserveLatency(Duration latency,
           ? latency
           : Duration{static_cast<Duration::rep>(
                 (std::uint64_t{previous.count()} * 7 + latency.count()) / 8)};
-  auto const delay_window = std::max(config_.loss_window, Duration{3s});
-  while (!delay_samples_.empty() &&
-         rate_controller_internal::Elapsed(
-             latest_time_, delay_samples_.front().first, delay_window)) {
-    delay_samples_.pop_front();
-  }
-  delay_samples_.emplace_back(latest_time_, latency);
+  TrimDelaySamples(latest_time_);
+  auto const end_to_end = admission_latency.value_or(latency);
+  delay_samples_.push_back({latest_time_, latency, end_to_end});
   if (delay_samples_.size() > config_.max_history_packets) {
     delay_samples_.pop_front();
   }
@@ -174,11 +171,24 @@ void RateController::ObserveLatency(Duration latency,
   std::vector<Duration> delays;
   delays.reserve(delay_samples_.size());
   for (auto const& sample : delay_samples_) {
-    delays.push_back(sample.second);
+    delays.push_back(sample.path_latency);
   }
   auto middle = delays.begin() + static_cast<std::ptrdiff_t>(delays.size() / 2);
   std::nth_element(delays.begin(), middle, delays.end());
   metrics_.base_latency = *middle;
+  auto const fresh_origin =
+      !sent_at || (*sent_at >= path_started_at_ &&
+                   (!last_decrease_at_ || *sent_at > *last_decrease_at_));
+  if (config_.latency_target_percentile) {
+    // Check the whole cohort at the next control tick. A timely new sample
+    // must not cause another reduction for a previously slow cohort.
+    if (fresh_origin && end_to_end > config_.latency_target &&
+        latency.count() >
+            std::uint64_t{config_.latency_target.count()} * 4 / 5) {
+      pending_latency_violation_ = true;
+    }
+    return;
+  }
   // Small bursts well inside the latency budget should not cause repeated
   // multiplicative backoffs. Keep proactive queue control near the target.
   auto const near_target = metrics_.smoothed_latency.count() >=
@@ -194,9 +204,7 @@ void RateController::ObserveLatency(Duration latency,
                                           config_.latency_target / 10;
   pending_latency_violation_ =
       pending_latency_violation_ ||
-      ((over_target || excess_delay || growing_queue) &&
-       (!sent_at || (*sent_at >= path_started_at_ &&
-                     (!last_decrease_at_ || *sent_at > *last_decrease_at_))));
+      ((over_target || excess_delay || growing_queue) && fresh_origin);
   RefreshConstraints(last_queue_age_);
 }
 
@@ -260,19 +268,27 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     return;
   }
   last_control_at_ = now;
+  if (config_.latency_target_percentile) {
+    RefreshPercentile(now);
+    RefreshConstraints(local_queue_age);
+  }
   auto const new_outcomes = outcome_generation_ != evaluated_generation_;
   evaluated_generation_ = outcome_generation_;
   auto const new_losses = loss_generation_ != evaluated_loss_generation_;
   evaluated_loss_generation_ = loss_generation_;
 
   auto const queue_overdue =
-      lower_blocked && local_queue_age > config_.latency_target;
+      lower_blocked && local_queue_age > config_.DatagramLifetime();
   auto const queue_grew =
       queue_overdue && local_queue_age > last_reduced_queue_age_;
   if (!queue_overdue) {
     last_reduced_queue_age_ = Duration::zero();
   }
-  auto const new_latency_violation = pending_latency_violation_;
+  auto const new_latency_violation =
+      pending_latency_violation_ &&
+      (!config_.latency_target_percentile ||
+       (metrics_.percentile_latency > config_.latency_target &&
+        !percentile_path_has_headroom_));
   pending_latency_violation_ = false;
   auto const loss_over_target =
       metrics_.window_samples >= config_.min_samples &&
@@ -329,11 +345,16 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
       metrics_.smoothed_latency <=
           metrics_.base_latency + config_.latency_target / 10 &&
       latest_latency_ <= metrics_.base_latency + config_.latency_target / 10;
-  auto const healthy_delay = stable_above_target || (
-      metrics_.window_max_latency.count() <=
-          static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5 &&
-      latest_latency_.count() <=
-          static_cast<std::uint64_t>(config_.latency_target.count()) * 4 / 5);
+  auto const headroom_limit =
+      std::uint64_t{config_.latency_target.count()} * 4 / 5;
+  auto const healthy_delay =
+      config_.latency_target_percentile
+          ? percentile_path_has_headroom_ ||
+                (metrics_.percentile_latency &&
+                 *metrics_.percentile_latency <= config_.latency_target)
+          : stable_above_target ||
+                (metrics_.window_max_latency.count() <= headroom_limit &&
+                 latest_latency_.count() <= headroom_limit);
 
   if (!sender_active || !healthy_loss || !healthy_delay || !new_outcomes ||
       lower_blocked || metrics_.history_limited ||
@@ -393,8 +414,64 @@ void RateController::ResetPath(TimePoint now) {
   last_reduced_queue_age_ = Duration::zero();
   window_lost_packets_ = 0;
   delay_samples_.clear();
+  percentile_path_has_headroom_ = false;
   delivery_rate_at_.reset();
   delivery_rate_from_backlog_ = false;
+}
+
+void RateController::TrimDelaySamples(TimePoint now) {
+  auto const window = std::max(config_.loss_window, Duration{3s});
+  while (!delay_samples_.empty() &&
+         rate_controller_internal::Elapsed(
+             now, delay_samples_.front().observed_at, window)) {
+    delay_samples_.pop_front();
+  }
+}
+
+void RateController::RefreshPercentile(TimePoint now) {
+  TrimDelaySamples(now);
+  auto const count = delay_samples_.size();
+  metrics_.percentile_latency_samples = count;
+  metrics_.percentile_latency.reset();
+  percentile_path_has_headroom_ = false;
+  if (count == 0) {
+    return;
+  }
+
+  auto const rank = (count * *config_.latency_target_percentile + 99) / 100;
+  auto const headroom_limit =
+      std::uint64_t{config_.latency_target.count()} * 4 / 5;
+  auto const baseline_limit = std::uint64_t{metrics_.base_latency.count()} +
+                              config_.latency_target.count() / 10;
+  std::vector<Duration> delays;
+  delays.reserve(count);
+  std::size_t within_headroom = 0;
+  std::size_t near_baseline = 0;
+  for (auto const& sample : delay_samples_) {
+    delays.push_back(sample.admission_latency);
+    if (sample.path_latency.count() <= headroom_limit) {
+      ++within_headroom;
+    }
+    if (sample.path_latency.count() <= baseline_limit) {
+      ++near_baseline;
+    }
+  }
+  // A backlogged local producer can make end-to-end delay exceed its goal
+  // on an otherwise healthy path. Cutting the wire rate would grow its queue.
+  percentile_path_has_headroom_ = within_headroom >= rank;
+  if (count >= config_.min_samples) {
+    // A stable propagation floor close to the target can support more wire
+    // throughput. If it already exceeds the target, allow one correction
+    // before probing again. The observed constraint remains visible.
+    if (near_baseline >= rank &&
+        (metrics_.base_latency <= config_.latency_target ||
+         last_decrease_at_)) {
+      percentile_path_has_headroom_ = true;
+    }
+    auto pos = delays.begin() + static_cast<std::ptrdiff_t>(rank - 1);
+    std::nth_element(delays.begin(), pos, delays.end());
+    metrics_.percentile_latency = *pos;
+  }
 }
 
 void RateController::TrimHistory(TimePoint now) {
@@ -459,11 +536,15 @@ void RateController::RefreshConstraints(Duration local_queue_age) {
       window_lost_packets_ * 1000ULL >
           config_.max_loss_per_mille *
               static_cast<std::uint64_t>(metrics_.window_samples);
-  metrics_.constraints_unmet =
-      metrics_.feedback_stale || metrics_.feedback_incomplete ||
-      observed_loss_over_target || latest_latency_ > config_.latency_target ||
-      metrics_.window_max_latency > config_.latency_target ||
-      local_queue_age > config_.latency_target;
+  auto const delay_over_target =
+      config_.latency_target_percentile
+          ? metrics_.percentile_latency > config_.latency_target
+          : latest_latency_ > config_.latency_target ||
+                metrics_.window_max_latency > config_.latency_target ||
+                local_queue_age > config_.latency_target;
+  metrics_.constraints_unmet = metrics_.feedback_stale ||
+                               metrics_.feedback_incomplete ||
+                               observed_loss_over_target || delay_over_target;
 }
 
 void RateController::DecreaseRate(std::uint64_t divisor) {

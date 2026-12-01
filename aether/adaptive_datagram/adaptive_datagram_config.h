@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "aether/clock.h"
 
@@ -60,6 +61,18 @@ struct Config {
   // one-way deadline was met.
   std::int64_t peer_clock_offset_us{0};
 
+  // When set, target this nearest-rank percentile (1..100) of the recent
+  // one-way delay samples, from local queue admission to peer reception.
+  // Feedback echoes at most one timing sample per report. The slow tail may
+  // still be delivered up to one feedback_timeout beyond latency_target.
+  // Without a percentile, latency_target remains the hard datagram lifetime.
+  std::optional<std::uint32_t> latency_target_percentile{};
+
+  [[nodiscard]] Duration DatagramLifetime() const {
+    return latency_target_percentile ? latency_target + feedback_timeout
+                                     : latency_target;
+  }
+
   // Explicit bounds keep resource requests and bytes * microseconds arithmetic
   // representable on supported targets. Invalid settings are never clamped.
   [[nodiscard]] bool Validate() const {
@@ -68,6 +81,10 @@ struct Config {
         std::numeric_limits<std::uint64_t>::max() / 1000000U;
     return max_loss_per_mille <= 1000 && loss_window > Duration::zero() &&
            latency_target > Duration::zero() &&
+           (!latency_target_percentile ||
+            (*latency_target_percentile >= 1 &&
+             *latency_target_percentile <= 100 &&
+             latency_target <= Duration::max() - feedback_timeout)) &&
            feedback_interval > Duration::zero() &&
            feedback_timeout > feedback_interval &&
            control_interval > Duration::zero() &&
