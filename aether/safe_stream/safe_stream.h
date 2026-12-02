@@ -32,6 +32,7 @@
 #include "aether/stream_api/api_call_adapter.h"
 
 #include "aether/stream_api/istream.h"
+#include "aether/types/packed_size.h"
 
 #include "aether/tele.h"
 
@@ -237,7 +238,7 @@ class SafeStream final : public ByteStream,
     AETHER_TELED_DEBUG("Safe stream update");
     static constexpr std::size_t kSendOverhead =
         1 + sizeof(SafeStreamOffset) + SafeStreamWireDelta::kMaxWireBytes + 1 +
-        2;
+        PackedSize::kMaxWireBytes;
 
     auto out_info = out_->stream_info();
     stream_info_.link_state = out_info.link_state;

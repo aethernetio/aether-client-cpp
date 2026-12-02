@@ -16,6 +16,7 @@
 
 #include <unity.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "aether/ae_context.h"
@@ -185,6 +186,35 @@ void test_SafeStreamWaitsForCarrierBackpressure() {
   TEST_ASSERT_TRUE(writes > 0);
 }
 
+void test_SafeStreamLargeChunksFitCarrierBeforeFirstAck() {
+  constexpr std::size_t kCarrierBudget = 3741;
+  TestContext ctx;
+  MockWriteStream carrier{ctx, kCarrierBudget};
+  auto large_config = config;
+  large_config.window_size = 24 * 1024;
+  large_config.max_packet_size = 20 * 1024;
+  large_config.buffer_capacity = 64 * 1024;
+  SafeStream safe{ctx, large_config};
+  safe.LinkOut(carrier);
+
+  unsigned writes{};
+  std::size_t largest{};
+  Subscription sent = carrier.on_write_event().Subscribe(
+      [&](auto const& packet) {
+        ++writes;
+        largest = std::max(largest, packet.size());
+      });
+  // Hold back all ACKs so both the offset and the payload length use
+  // their extended wire encodings in the fourth chunk.
+  safe.Write(DataBuffer(large_config.max_packet_size, 42));
+  auto epoch = Now();
+  for (unsigned i = 0; i < 20 && writes < 4; ++i) {
+    ctx.Update(epoch += 1ms);
+  }
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT(4, writes);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT(kCarrierBudget, largest);
+}
+
 void test_AdaptiveSafeStreamRestoresWriteCreditAfterSingleByteAck() {
   TestContext ctx;
   MockWriteStream carrier{ctx, 120};
@@ -223,6 +253,7 @@ int test_safe_stream() {
   RUN_TEST(ae::test_safe_stream::test_SafeStreamPacketLoss);
   RUN_TEST(ae::test_safe_stream::test_SafeStreamStopBeforeTransmission);
   RUN_TEST(ae::test_safe_stream::test_SafeStreamWaitsForCarrierBackpressure);
+  RUN_TEST(ae::test_safe_stream::test_SafeStreamLargeChunksFitCarrierBeforeFirstAck);
   RUN_TEST(ae::test_safe_stream::
                test_AdaptiveSafeStreamRestoresWriteCreditAfterSingleByteAck);
   return UNITY_END();
