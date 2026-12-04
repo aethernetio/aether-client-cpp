@@ -63,6 +63,9 @@ struct Config {
   // An RTT/2 assumption is not clock synchronization and cannot prove that a
   // one-way deadline was met.
   std::int64_t peer_clock_offset_us{0};
+  // Keep deadline accounting while letting independently applicable data
+  // reach a consumer that can decide whether it is still useful.
+  bool deliver_late{false};
 
   // When set, target this nearest-rank percentile (1..100) of the recent
   // one-way delay samples, from local queue admission to peer reception.
@@ -93,12 +96,12 @@ struct Config {
     return max_loss_per_mille <= 1000 && LossLimitBasisPoints() <= 10000 &&
            loss_window > Duration::zero() &&
            latency_target > Duration::zero() &&
+           feedback_interval > Duration::zero() &&
+           feedback_timeout > feedback_interval &&
            (!latency_target_percentile ||
             (control_latency && *latency_target_percentile >= 1 &&
              *latency_target_percentile <= 100 &&
              latency_target <= Duration::max() - feedback_timeout)) &&
-           feedback_interval > Duration::zero() &&
-           feedback_timeout > feedback_interval &&
            control_interval > Duration::zero() &&
            control_interval <= feedback_timeout &&
            min_rate_bytes_per_second > 0 &&

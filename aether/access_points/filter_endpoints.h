@@ -23,7 +23,42 @@
 #include "aether/config.h"
 #include "aether/types/address.h"
 
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+#  include <cstdlib>
+#  include <string_view>
+#  if defined(__ANDROID__)
+#    include <sys/system_properties.h>
+#  endif
+#  include "aether/types/server_id.h"
+#endif
+
 namespace ae {
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+inline bool FilterProductRelayProtocol(Endpoint const& endpoint, ServerId server) {
+  if (server == ServerId{0}) {
+    return true;  // The SDK's registration server uses TCP.
+  }
+  static std::string_view const transport = []() -> std::string_view {
+    if (auto const* option = std::getenv("APPTRAVERSE_CLOUD_PROTOCOL")) {
+      return option;
+    }
+#  if defined(__ANDROID__)
+    static char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.apptraverse.cloud_protocol", value) > 0) {
+      return value;
+    }
+#  endif
+    return {};
+  }();
+  if (transport == "udp") {
+    return endpoint.protocol == Protocol::kUdp;
+  }
+  if (transport == "tcp") {
+    return endpoint.protocol == Protocol::kTcp;
+  }
+  return true;
+}
+#endif
 template <AddrVersion... supported_versions>
 bool FilterAddresses(Endpoint const& address) {
   auto addr_version = address.address.Index();

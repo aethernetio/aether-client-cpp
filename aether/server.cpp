@@ -42,6 +42,9 @@ void Server::Loaded() {
   // Channels cache platform/configuration-specific factories. Rebuild only
   // when that cached selection is incompatible, preserving valid statistics.
   bool rebuild = channels.empty();
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+  std::vector<Endpoint> cached_endpoints;
+#endif
   for (auto const& channel : channels) {
     auto loaded = channel.Load();
     if (!loaded) {
@@ -51,6 +54,15 @@ void Server::Loaded() {
       std::abort();
     }
     auto const endpoint = loaded->endpoint();
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+    if (endpoint) {
+      if (!FilterProductRelayProtocol(*endpoint, server_id)) {
+        rebuild = true;
+        break;
+      }
+      cached_endpoints.push_back(*endpoint);
+    }
+#endif
     if (endpoint &&
         !FilterProtocol<Protocol::kTcp, Protocol::kUdp, Protocol::kWebSocket,
                         Protocol::kWebSocketSecure>(*endpoint)) {
@@ -58,6 +70,22 @@ void Server::Loaded() {
       break;
     }
   }
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+  // Older native profiles only generated TCP channels. Recreate the allowed
+  // channels from the already registered endpoints without re-registering.
+  if (!rebuild) {
+    rebuild = std::any_of(endpoints.begin(), endpoints.end(), [&](auto const& endpoint) {
+      return FilterAddresses<AddrVersion::kIpV4, AddrVersion::kIpV6, AddrVersion::kNamed>(endpoint) &&
+             FilterProtocol<Protocol::kTcp, Protocol::kUdp, Protocol::kWebSocket,
+                            Protocol::kWebSocketSecure>(endpoint) &&
+             FilterProductRelayProtocol(endpoint, server_id) &&
+             std::none_of(cached_endpoints.begin(), cached_endpoints.end(), [&](auto const& cached) {
+               return cached.protocol == endpoint.protocol && cached.port == endpoint.port &&
+                      cached.address == endpoint.address;
+             });
+    });
+  }
+#endif
   if (rebuild) {
     Register();
     return;

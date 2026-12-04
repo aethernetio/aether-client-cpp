@@ -75,6 +75,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     PeerPath view;
     Time created{Clock::now()};
     Time received{created};
+    std::optional<Time> last_application_data;
     Time sent{};
     Uid schedule_id{RandomPeerToken()};
     TimePoint next_ping{};
@@ -699,10 +700,18 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       return false;
     }
 #  endif
-    return path.session->ready() && !path.hard_failed &&
-           (!AE_ENABLE_PING ||
-            path.view.receive_presence.IsOnline(
-                Now(), connectivity.offline_detection_timeout()));
+    if (!path.session->ready() || path.hard_failed) return false;
+    auto const& presence = path.view.receive_presence;
+    auto const timeout = connectivity.offline_detection_timeout();
+    if (!AE_ENABLE_PING || presence.IsOnline(Now(), timeout)) return true;
+    // Only a previously confirmed, continuously listening session may use
+    // authenticated payload traffic to bridge a missing presence Pong.
+    return presence.has_confirmed_schedule &&
+           presence.desired.interval > Duration{} &&
+           presence.desired.rx_window >= presence.desired.interval &&
+           presence.confirmed_rx_window >= presence.confirmed_interval &&
+           path.last_application_data &&
+           Clock::now() - *path.last_application_data < timeout;
   }
   void RefreshInterfaces() {
     std::vector<PeerInterface> available;
@@ -1127,6 +1136,8 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       }
 #  endif
     } else if (message->method == PeerSessionMethod::kData) {
+      // Unprotect above has verified the endpoint's session and sequence.
+      path->last_application_data = path->received;
       ++path->view.statistics.received_messages;
       path->view.statistics.received_bytes += message->body.size();
       poll_busy = true;

@@ -154,11 +154,14 @@ P2pMessageStreamManager& Client::message_stream_manager() {
   return *message_stream_manager_;
 }
 
-PrioritySendQueue& Client::send_queue() {
-  if (!send_queue_) {
-    send_queue_ = std::make_unique<PrioritySendQueue>(AeContext{*this});
+PrioritySendQueue& Client::send_queue(bool direct_only) {
+  // A TCP write can remain active until its socket becomes writable. Keep
+  // direct-only UDP streams outside that queue so they can make progress.
+  auto& queue = direct_only ? direct_send_queue_ : send_queue_;
+  if (!queue) {
+    queue = std::make_unique<PrioritySendQueue>(AeContext{*this});
   }
-  return *send_queue_;
+  return *queue;
 }
 
 bool Client::IsLocallyOnline() const noexcept {

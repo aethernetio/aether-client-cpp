@@ -68,7 +68,7 @@ struct ServerPresenceState : ReceivePresenceState {
 };
 
 class ClientConnectivityPolicy : public Obj {
-  AE_OBJECT(ClientConnectivityPolicy, Obj, 0)
+  AE_OBJECT(ClientConnectivityPolicy, Obj, 1)
 
  public:
   class RxTimingConfig {
@@ -112,6 +112,24 @@ class ClientConnectivityPolicy : public Obj {
   AE_CLASS_NO_COPY_MOVE(ClientConnectivityPolicy);
 
   AE_OBJECT_REFLECT(AE_MMBRS(rx_targets_, rx_timings_, peer_rx_timings_))
+  template <typename Dnv>
+  void Save(Version<0>, Dnv& dnv) const {
+    dnv(base_);
+    dnv(rx_targets_, rx_timings_);
+  }
+  template <typename Dnv>
+  void Load(Version<0>, Dnv& dnv) {
+    dnv(base_);
+    dnv(rx_targets_, rx_timings_);
+  }
+  template <typename Dnv>
+  void Save(CurrentVersion, Dnv& dnv) const {
+    dnv(peer_rx_timings_);
+  }
+  template <typename Dnv>
+  void Load(CurrentVersion, Dnv& dnv) {
+    dnv(peer_rx_timings_);
+  }
 
   RxTimingConfig ConfigureRxTimings(
       RequestPolicy::Variant targets = RequestPolicy::All{});

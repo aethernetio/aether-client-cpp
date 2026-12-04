@@ -19,6 +19,9 @@ struct StreamSendPolicy {
   SendPriority priority{SendPriority::kNormal};
   // Application payload limit; reliable/adaptive wrappers fragment above this.
   std::uint32_t max_packet_bytes{1200};
+  // Runtime permission; deliberately excluded from persistent stream
+  // definitions.
+  bool immediate_direct_datagram{};
 };
 #if AE_SUPPORT_RAW_BALANCER
 // All rates are charged bytes/second. Times are monotonic microseconds.

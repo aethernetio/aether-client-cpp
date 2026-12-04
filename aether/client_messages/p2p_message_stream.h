@@ -47,6 +47,7 @@
 namespace ae {
 class Client;
 class Cloud;
+class PeerTransport;
 namespace p2p_stream_internal {
 class MessageSendStream;
 }  // namespace p2p_stream_internal
@@ -76,6 +77,10 @@ class P2pStream final : public ByteIStream {
   AE_CLASS_NO_COPY_MOVE(P2pStream);
 
   WriteAction& Write(DataBuffer&& data) override;
+  // Direct-only opt-in. A successful call has already submitted the datagram
+  // to the local socket. False means no bytes were accepted. Call from the
+  // stream's scheduler thread, as for Write().
+  [[nodiscard]] bool TryWriteImmediateDirectDatagram(DataBuffer&& data);
   StreamUpdateEvent const& stream_update_event() override;
   StreamInfo stream_info() const override;
   OutDataEvent const& out_data_event() override;
@@ -123,6 +128,14 @@ class P2pStream final : public ByteIStream {
       std::unique_ptr<IServerConnectionFactory> factory);
   WriteAction* OnWrite(AeMessage&& message);
   WriteAction* SendNow(AeMessage const& message);
+  bool CanWriteImmediateDirectDatagram() const {
+#if AE_SUPPORT_RAW_BALANCER
+    if (binding_.resource) {
+      return false;
+    }
+#endif
+    return !route_policy_.cloud && send_policy_.immediate_direct_datagram;
+  }
 
   AeContext ae_context_;
   PtrView<Client> client_;

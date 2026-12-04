@@ -119,8 +119,9 @@ class PeerDeliveryWindow {
       if (gap >= 256) {
         window.bits = {};
       } else {
+        auto const shift = static_cast<std::size_t>(gap);
         for (std::size_t bit = 256; bit-- > 0;) {
-          bool value = bit >= gap && Test(window, bit - gap);
+          bool value = bit >= shift && Test(window, bit - shift);
           Set(window, bit, value);
         }
       }

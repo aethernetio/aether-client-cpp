@@ -122,9 +122,10 @@ class SafeStreamSendAction {
     auto confirm_index = IndexType(confirm_offset);
     AETHER_TELED_DEBUG("Receive ack for offset {} index {}", confirm_offset,
                        confirm_index);
-    // if not in a current range, ignore
-    if (!IndexRangeType{sending_buffer_.begin(), sending_buffer_.end()}.InRange(
-            confirm_index, sending_buffer_.begin())) {
+    // Acknowledgements name an inclusive byte index. The buffer end is
+    // exclusive, including when all bytes have already been acknowledged.
+    if (Distance(sending_buffer_.begin(), confirm_index) >=
+        sending_buffer_.size()) {
       AETHER_TELED_DEBUG("Ack is not in a current range");
       return false;
     }
@@ -158,9 +159,8 @@ class SafeStreamSendAction {
       return;
     }
     auto request_index = IndexType(request_offset);
-    // if not in a current range
-    if (!IndexRangeType{sending_buffer_.begin(), sending_buffer_.end()}.InRange(
-            request_index, sending_buffer_.begin())) {
+    if (Distance(sending_buffer_.begin(), request_index) >=
+        sending_buffer_.size()) {
       AETHER_TELED_WARNING("Request repeat send for not sent index {}",
                            request_index);
       return;

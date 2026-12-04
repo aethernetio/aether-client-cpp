@@ -106,6 +106,11 @@ HierarchicalStream::~HierarchicalStream() = default;
 WriteAction& HierarchicalStream::Write(DataBuffer&& data) {
   return stream_->Write(std::move(data));
 }
+bool HierarchicalStream::TryWriteImmediateDirectDatagram(DataBuffer&& data) {
+  return definition_.delivery == StreamDelivery::kMessages && transport_ &&
+         transport_->TryWriteImmediateDirectDatagram(std::move(data));
+}
+
 StreamInfo HierarchicalStream::stream_info() const {
   return stream_->stream_info();
 }
@@ -150,5 +155,18 @@ HierarchicalStream* StreamHierarchy::Find(std::uint32_t id) const {
     }
   }
   return nullptr;
+}
+void HierarchicalStream::SetPeerClockOffset(std::int64_t offset_us) {
+  if (definition_.delivery == StreamDelivery::kAdaptiveDatagram) {
+    static_cast<P2pAdaptiveDatagramStream*>(delivery_.get())
+        ->SetPeerClockOffset(offset_us);
+  }
+}
+void HierarchicalStream::SetDatagramPeer(std::uint64_t local,
+                                         std::uint64_t remote) {
+  if (definition_.delivery == StreamDelivery::kAdaptiveDatagram) {
+    static_cast<P2pAdaptiveDatagramStream*>(delivery_.get())
+        ->SetDatagramPeer(local, remote);
+  }
 }
 }  // namespace ae

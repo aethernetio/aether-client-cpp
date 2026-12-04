@@ -81,6 +81,8 @@ class AdaptiveDatagramStream final : public ByteIStream {
   ~AdaptiveDatagramStream() override;
   AE_CLASS_NO_COPY_MOVE(AdaptiveDatagramStream);
 
+  // Counts unique data or fresh valid feedback from the negotiated peer.
+  std::uint64_t peer_activity_sequence() const;
   void LinkOut(ByteIStream& stream);
   void Unlink();
   WriteAction& Write(DataBuffer&& data) override;
@@ -95,6 +97,8 @@ class AdaptiveDatagramStream final : public ByteIStream {
   adaptive_datagram::RateControllerMetrics const& metrics() const;
   std::uint64_t rate_bytes_per_second() const;
   bool valid() const;
+  void SetPeerClockOffset(std::int64_t offset_us);
+  void SetDatagramPeer(std::uint64_t local, std::uint64_t remote);
 
  private:
   struct Impl;

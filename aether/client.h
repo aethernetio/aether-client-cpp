@@ -54,7 +54,7 @@ class P2pStream;
 class PrioritySendQueue;
 
 class Client : public Obj {
-  AE_OBJECT(Client, Obj, 1)
+  AE_OBJECT(Client, Obj, 2)
 
   Client();
 
@@ -77,7 +77,7 @@ class Client : public Obj {
   CloudServerConnections& cloud_connection();
   ClientConnectivityPolicy::ptr const& connectivity_policy();
   P2pMessageStreamManager& message_stream_manager();
-  PrioritySendQueue& send_queue();
+  PrioritySendQueue& send_queue(bool direct_only = false);
 
   bool IsLocallyOnline() const noexcept;
   bool IsAetherOnline() const noexcept;
@@ -111,18 +111,31 @@ class Client : public Obj {
   AE_OBJECT_REFLECT(AE_MMBRS(aether_, client_id_, parent_uid_, uid_,
                              ephemeral_uid_, master_key_, cloud_, server_keys_,
                              connectivity_policy_, client_cloud_manager_))
+  // Product 2fb profiles split identity (S0) from peer configuration (S1).
+  // Keep those layouts; S2 carries modern adaptive stream intent separately.
   template <typename Dnv>
-  void Save(CurrentVersion, Dnv& dnv) const {
+  void Save(Version<0>, Dnv& dnv) const {
     dnv(base_);
     dnv(aether_, client_id_, parent_uid_, uid_, ephemeral_uid_, master_key_,
         cloud_, server_keys_, connectivity_policy_, client_cloud_manager_);
-    dnv(peer_identity_, peer_settings_, stream_definitions_);
   }
   template <typename Dnv>
   void Load(Version<0>, Dnv& dnv) {
     dnv(base_);
     dnv(aether_, client_id_, parent_uid_, uid_, ephemeral_uid_, master_key_,
         cloud_, server_keys_, connectivity_policy_, client_cloud_manager_);
+  }
+  template <typename Dnv>
+  void Save(Version<1>, Dnv& dnv) const {
+    std::vector<stream_definition_internal::Version0> definitions;
+    for (auto const& definition : stream_definitions_) {
+      definitions.push_back(
+          stream_definition_internal::Version0::FromModern(definition));
+    }
+    dnv(peer_identity_, peer_settings_, definitions);
+  }
+  template <typename Dnv>
+  void Load(Version<1>, Dnv& dnv) {
     std::vector<stream_definition_internal::Version0> definitions;
     dnv(peer_identity_, peer_settings_, definitions);
     stream_definitions_.clear();
@@ -131,11 +144,12 @@ class Client : public Obj {
     }
   }
   template <typename Dnv>
+  void Save(CurrentVersion, Dnv& dnv) const {
+    dnv(stream_definitions_);
+  }
+  template <typename Dnv>
   void Load(CurrentVersion, Dnv& dnv) {
-    dnv(base_);
-    dnv(aether_, client_id_, parent_uid_, uid_, ephemeral_uid_, master_key_,
-        cloud_, server_keys_, connectivity_policy_, client_cloud_manager_);
-    dnv(peer_identity_, peer_settings_, stream_definitions_);
+    dnv(stream_definitions_);
   }
   void SendTelemetry();
 
@@ -168,6 +182,7 @@ class Client : public Obj {
   std::unique_ptr<ServerConnectionManager> server_connection_manager_;
   std::unique_ptr<CloudServerConnections> cloud_connection_;
   std::unique_ptr<PrioritySendQueue> send_queue_;
+  std::unique_ptr<PrioritySendQueue> direct_send_queue_;
   std::unique_ptr<P2pMessageStreamManager> message_stream_manager_;
   std::map<Uid, std::unique_ptr<ae::PeerPresenceQuery>> peer_presence_queries_;
   std::map<Uid, std::vector<RemoteServerPresenceSample>> peer_cloud_presence_;

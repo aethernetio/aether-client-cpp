@@ -53,6 +53,11 @@ std::vector<ObjPtr<Channel>> EthernetAccessPoint::GenerateChannels(
                         Protocol::kWebSocketSecure>(endpoint)) {
       continue;
     }
+#if defined(APPTRAVERSE_CLOUD_PROTOCOL_OVERRIDE)
+    if (!FilterProductRelayProtocol(endpoint, s->server_id)) {
+      continue;
+    }
+#endif
     channels.emplace_back(EthernetChannel::ptr::Create(domain, aether, resolver,
                                                        poller, endpoint));
   }

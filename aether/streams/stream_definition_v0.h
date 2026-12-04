@@ -27,6 +27,22 @@ struct Version0 {
   std::optional<OfflineStorageSettings> storage;
   std::vector<Version0> children;
 
+  static Version0 FromModern(StreamDefinition const& source) {
+    Version0 legacy;
+    legacy.id = source.id;
+    legacy.name = source.name;
+    legacy.destination = source.destination;
+    legacy.service = source.service;
+    legacy.delivery = source.delivery;
+    legacy.routing = source.routing;
+    legacy.sending = source.sending;
+    legacy.storage = source.storage;
+    for (auto const& child : source.children) {
+      legacy.children.push_back(FromModern(child));
+    }
+    return legacy;
+  }
+
   StreamDefinition Upgrade() && {
     StreamDefinition definition;
     definition.id = id;
