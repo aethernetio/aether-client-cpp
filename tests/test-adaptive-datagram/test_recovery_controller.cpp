@@ -57,10 +57,14 @@ void test_DelayedLossCohortCannotPunishTheNewRate() {
   TEST_ASSERT_EQUAL_UINT32(1000, controller.metrics().window_loss_per_mille);
   TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
 
-  // A packet genuinely sent at the reduced rate may initiate a new response.
+  // One new failure does not qualify as an assessment of the reduced rate.
   LossCohort(controller, 300, 220, 1);
-  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
   TEST_ASSERT_TRUE(controller.metrics().window_samples == 41);
+  TEST_ASSERT_TRUE(controller.metrics().waiting_for_loss_sample);
+
+  LossCohort(controller, 1100, 1050);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
 }
 
 void test_RepeatedOldLatencyDoesNotReapplyBackoff() {
@@ -107,16 +111,17 @@ void test_LossWindowStillUsesCompletionTimeAfterEpochFiltering() {
 
 void test_FreshEpochBackoffsRespectConfiguredRateFloor() {
   Config config;
+  config.loss_window = 200ms;
   config.min_rate_bytes_per_second = 40000;
   config.max_rate_bytes_per_second = 64000;
   RateController controller{config, At(0)};
   LossCohort(controller, 100, 50);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
-  LossCohort(controller, 200, 150);
-  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
   LossCohort(controller, 300, 250);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
+  LossCohort(controller, 500, 450);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40000);
-  LossCohort(controller, 400, 350);
+  LossCohort(controller, 700, 650);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40000);
   TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
 }
@@ -218,6 +223,51 @@ void test_MissingFeedbackAfterIdleUsesTheNewBurstTimeout() {
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == learned / 2);
 }
 
+void test_LiveFeedbackWithoutNewReceiptsSlowsAnActiveSender() {
+  Config config;
+  RateController controller{config, At(0)};
+  controller.AcknowledgeSentAt(At(20));
+  for (std::uint32_t now = 100; now <= 1100; now += 100) {
+    controller.FeedbackReceived(At(now), Duration{40ms});
+    controller.Update(At(now), Duration::zero(), false, true, At(now - 1));
+    TEST_ASSERT_FALSE(controller.metrics().feedback_stale);
+    if (now <= 1000) {
+      TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                               controller.rate_bytes_per_second());
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_progress_backoffs);
+  TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second / 2,
+                           controller.rate_bytes_per_second());
+  controller.FeedbackReceived(At(2500), Duration{40ms});
+  controller.Update(At(2500), Duration::zero(), false, true, At(1110));
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_progress_backoffs);
+  controller.AcknowledgeSentAt(At(2450));
+  controller.FeedbackReceived(At(2600), Duration{40ms});
+  controller.Update(At(2600), Duration::zero(), false, true, At(2599));
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_progress_backoffs);
+}
+
+void test_UnconfirmedCohortSlowsWithoutClaimingConfirmedLoss() {
+  Config config;
+  RateController controller{config, At(0)};
+  for (std::size_t i = 0; i < 40; ++i) {
+    controller.RecordOutcome(At(100), 800, true, Duration{20ms}, At(40));
+  }
+  controller.FeedbackReceived(At(100), Duration{40ms});
+  controller.Update(At(100), Duration::zero());
+  for (std::size_t i = 0; i < 10; ++i) {
+    controller.RecordUnconfirmed(At(200), At(80));
+  }
+  controller.FeedbackReceived(At(200), Duration{40ms});
+  controller.Update(At(200), Duration::zero());
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().unconfirmed_backoffs);
+  TEST_ASSERT_EQUAL_UINT64(0, controller.metrics().total_lost_packets);
+  TEST_ASSERT_TRUE(controller.metrics().feedback_incomplete);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() <
+                   config.initial_rate_bytes_per_second);
+}
+
 void test_StaleOrPreviousPathDeliveryEstimateCannotCapNewRate() {
   Config config;
   RateController controller{config, At(0)};
@@ -256,6 +306,8 @@ void test_PreviousPathOriginsCannotBackOffTheResetPath() {
 
 int test_recovery_controller() {
   UNITY_BEGIN();
+  RUN_TEST(ae::test_recovery_controller::test_LiveFeedbackWithoutNewReceiptsSlowsAnActiveSender);
+  RUN_TEST(ae::test_recovery_controller::test_UnconfirmedCohortSlowsWithoutClaimingConfirmedLoss);
   RUN_TEST(ae::test_recovery_controller::
                test_DelayedLossCohortCannotPunishTheNewRate);
   RUN_TEST(ae::test_recovery_controller::

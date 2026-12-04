@@ -24,6 +24,7 @@
 #  include <cstdint>
 #  include <deque>
 #  include <optional>
+#  include <set>
 
 #  include "aether/adaptive_datagram/adaptive_datagram_config.h"
 #  include "aether/clock.h"
@@ -45,6 +46,12 @@ struct RateControllerMetrics {
   std::uint64_t delivered_bytes{0};
   std::uint64_t total_outcomes{0};
   std::uint64_t total_lost_packets{0};
+  std::size_t pending_ack_gaps{0};
+  std::uint64_t ack_gap_backoffs{0};
+  std::uint64_t ack_progress_backoffs{0};
+  std::uint64_t unconfirmed_backoffs{0};
+  std::size_t current_rate_samples{0};
+  bool waiting_for_loss_sample{false};
   Duration rtt{0};
   std::uint64_t rate{0};
   bool constraints_unmet{false};
@@ -60,6 +67,7 @@ struct RateControllerMetrics {
   // capped at max_history_packets samples.
   std::optional<Duration> percentile_latency{};
   std::size_t percentile_latency_samples{};
+  Duration effective_loss_window{};
 };
 
 // A clock-injected runtime controller: no Now(), sleeping, sockets, or
@@ -81,7 +89,11 @@ class RateController {
   void RecordOutcome(TimePoint completed_at, std::size_t payload_bytes,
                      bool delivered_on_time, Duration latency,
                      std::optional<TimePoint> sent_at = std::nullopt);
-  void RecordUnconfirmed(TimePoint completed_at);
+  void RecordUnconfirmed(TimePoint completed_at,
+                         std::optional<TimePoint> sent_at = std::nullopt);
+  // Count each unresolved receive gap once, independently of final outcomes.
+  void RecordAckGap(TimePoint sent_at);
+  void ResolveAckGap(TimePoint sent_at);
   // Live end-to-end delay feedback protects the path before an outcome matures.
   // Call only with a clock-corrected, trustworthy one-way latency sample.
   // The caller must deduplicate repeated reports of the same sample.
@@ -91,6 +103,7 @@ class RateController {
                       std::optional<TimePoint> sent_at = std::nullopt,
                       std::optional<Duration> admission_latency = std::nullopt);
   void FeedbackReceived(TimePoint now, Duration rtt);
+  void AcknowledgeSentAt(TimePoint sent_at);
   // Unique acknowledged wire bytes divided by a measurement interval. This
   // is a lower bound on capacity when the source is application limited.
   void ObserveDeliveryRate(TimePoint now, std::uint64_t bytes_per_second,
@@ -100,7 +113,8 @@ class RateController {
   // queue age by itself neither lowers the wire rate nor prohibits probing.
   // A sender is active while there is queued data or outstanding feedback.
   void Update(TimePoint now, Duration local_queue_age,
-              bool lower_blocked = false, bool sender_active = true);
+              bool lower_blocked = false, bool sender_active = true,
+              std::optional<TimePoint> newest_in_flight = std::nullopt);
   void ResetPath(TimePoint now);
 
   // window_* and history_limited are snapshots refreshed by Update(). Lifetime
@@ -116,9 +130,23 @@ class RateController {
  private:
   struct Outcome {
     TimePoint completed_at;
+    TimePoint sent_at;
     std::size_t payload_bytes;
     bool delivered_on_time;
     Duration latency;
+  };
+  struct LossSamples {
+    std::size_t count{};
+    std::size_t lost{};
+    [[nodiscard]] bool Exceeds(std::uint32_t basis_points) const {
+      return lost * 10000ULL > basis_points * static_cast<std::uint64_t>(count);
+    }
+  };
+  struct RateLossSamples {
+    LossSamples confirmed;
+    LossSamples with_ack_gaps;
+    bool has_ack_gaps{};
+    std::size_t unconfirmed{};
   };
 
   void RefreshWindow(TimePoint now);
@@ -126,6 +154,10 @@ class RateController {
   void TrimDelaySamples(TimePoint now);
   void RefreshPercentile(TimePoint now);
   void RefreshConstraints(Duration local_queue_age);
+  [[nodiscard]] bool AtCurrentRate(TimePoint sent_at) const;
+  [[nodiscard]] RateLossSamples LossAtCurrentRate(TimePoint now) const;
+  bool TryLossProbe(TimePoint now, std::uint32_t step_basis_points);
+  void RateChanged(TimePoint now);
   void DecreaseRate(std::uint64_t divisor);
   void IncreaseRate(std::uint64_t divisor = 20);
 
@@ -138,21 +170,32 @@ class RateController {
   std::optional<TimePoint> truncated_through_;
   std::optional<TimePoint> latest_uncertain_at_;
   std::optional<TimePoint> last_decrease_at_;
-  std::optional<TimePoint> latest_loss_origin_;
+  std::multiset<TimePoint> ack_gap_origins_;
+  std::deque<TimePoint> current_rate_unconfirmed_;
   TimePoint latest_time_;
   TimePoint path_started_at_;
   TimePoint last_control_at_;
   TimePoint last_feedback_at_;
+  TimePoint latest_acknowledged_send_;
   std::optional<TimePoint> feedback_expected_since_;
   TimePoint last_rate_change_at_;
+  std::optional<Duration> loss_validation_window_;
+  std::optional<TimePoint> loss_headroom_since_;
+  std::optional<std::uint64_t> rate_before_loss_probe_;
+  struct FailedLossRate {
+    std::uint64_t rate;
+    TimePoint observed_at;
+  };
+  std::optional<FailedLossRate> failed_loss_rate_;
+  // Slow senders may need more than one time window for a usable sample.
+  std::deque<bool> recent_rate_outcomes_;
   std::uint64_t outcome_generation_{0};
   std::uint64_t evaluated_generation_{0};
-  std::uint64_t loss_generation_{0};
-  std::uint64_t evaluated_loss_generation_{0};
   bool stale_reduced_{false};
   bool feedback_timeout_pending_{false};
   std::uint32_t healthy_intervals_{0};
   Duration latest_latency_{0};
+  Duration smoothed_feedback_rtt_{0};
   bool pending_latency_violation_{false};
   Duration last_queue_age_{0};
   Duration last_reduced_queue_age_{0};

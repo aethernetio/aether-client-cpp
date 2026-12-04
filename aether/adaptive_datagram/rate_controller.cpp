@@ -53,10 +53,12 @@ RateController::RateController(Config const& config, TimePoint now)
       path_started_at_{now},
       last_control_at_{now},
       last_feedback_at_{now},
+      latest_acknowledged_send_{now},
       feedback_expected_since_{now},
       last_rate_change_at_{now} {
   assert(valid_ && "Adaptive datagram configuration must be valid");
   metrics_.rate = valid_ ? config_.initial_rate_bytes_per_second : 0;
+  metrics_.effective_loss_window = config_.loss_window;
 }
 
 void RateController::RecordOutcome(TimePoint completed_at,
@@ -84,7 +86,8 @@ void RateController::RecordOutcome(TimePoint completed_at,
   }
   // Completion normally arrives in chronological order. Inserting by time also
   // makes delayed reports deterministic without corrupting the sliding window.
-  Outcome outcome{completed_at, payload_bytes, delivered_on_time, latency};
+  auto const origin = sent_at.value_or(completed_at);
+  Outcome outcome{completed_at, origin, payload_bytes, delivered_on_time, latency};
   history_changed_ = true;
   if (outcomes_.empty() || outcomes_.back().completed_at <= completed_at) {
     outcomes_.push_back(outcome);
@@ -103,6 +106,15 @@ void RateController::RecordOutcome(TimePoint completed_at,
     }
     outcomes_.pop_front();
   }
+  if (!AtCurrentRate(origin)) {
+    return;
+  }
+  if (loss_validation_window_) {
+    recent_rate_outcomes_.push_back(delivered_on_time);
+    if (recent_rate_outcomes_.size() > config_.min_samples) {
+      recent_rate_outcomes_.pop_front();
+    }
+  }
   if (outcome_generation_ == std::numeric_limits<std::uint64_t>::max()) {
     // Preserve the new-sample distinction after counter saturation.
     outcome_generation_ = 1;
@@ -110,23 +122,13 @@ void RateController::RecordOutcome(TimePoint completed_at,
   } else {
     ++outcome_generation_;
   }
-  if (!delivered_on_time) {
-    auto const origin = sent_at.value_or(completed_at);
-    latest_loss_origin_ =
-        latest_loss_origin_ ? std::max(*latest_loss_origin_, origin) : origin;
-    if (loss_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-      loss_generation_ = 1;
-      evaluated_loss_generation_ = 0;
-    } else {
-      ++loss_generation_;
-    }
-  }
   // Final outcomes mature after a feedback grace period. Their historical
   // latency belongs in the window but must not overwrite current path delay or
   // trigger a second fast reduction after the path has already recovered.
 }
 
-void RateController::RecordUnconfirmed(TimePoint completed_at) {
+void RateController::RecordUnconfirmed(TimePoint completed_at,
+                                       std::optional<TimePoint> sent_at) {
   if (!valid_) {
     return;
   }
@@ -139,10 +141,113 @@ void RateController::RecordUnconfirmed(TimePoint completed_at) {
   if (!latest_uncertain_at_ || completed_at > *latest_uncertain_at_) {
     latest_uncertain_at_ = completed_at;
   }
+  if (sent_at && AtCurrentRate(*sent_at)) {
+    current_rate_unconfirmed_.push_back(latest_time_);
+    if (current_rate_unconfirmed_.size() > config_.max_history_packets) {
+      current_rate_unconfirmed_.pop_front();
+    }
+  }
   metrics_.feedback_incomplete = true;
   metrics_.window_valid = false;
   healthy_intervals_ = 0;
   RefreshConstraints(last_queue_age_);
+}
+
+void RateController::RecordAckGap(TimePoint sent_at) {
+  assert(valid_ && sent_at >= path_started_at_);
+  ack_gap_origins_.insert(sent_at);
+  metrics_.pending_ack_gaps = ack_gap_origins_.size();
+}
+
+void RateController::ResolveAckGap(TimePoint sent_at) {
+  auto const gap = ack_gap_origins_.find(sent_at);
+  assert(gap != ack_gap_origins_.end());
+  if (gap != ack_gap_origins_.end()) {
+    ack_gap_origins_.erase(gap);
+  }
+  metrics_.pending_ack_gaps = ack_gap_origins_.size();
+}
+
+bool RateController::AtCurrentRate(TimePoint sent_at) const {
+  return sent_at >= path_started_at_ &&
+         (last_rate_change_at_ == path_started_at_ || sent_at > last_rate_change_at_);
+}
+
+RateController::RateLossSamples RateController::LossAtCurrentRate(TimePoint now) const {
+  auto const window = metrics_.effective_loss_window;
+  RateLossSamples result;
+  for (auto it = outcomes_.rbegin(); it != outcomes_.rend(); ++it) {
+    if (rate_controller_internal::Elapsed(now, it->completed_at, window)) {
+      break;
+    }
+    if (!AtCurrentRate(it->sent_at)) {
+      continue;
+    }
+    ++result.confirmed.count;
+    result.confirmed.lost += !it->delivered_on_time;
+    if (!rate_controller_internal::Elapsed(now, it->sent_at, window)) {
+      ++result.with_ack_gaps.count;
+      result.with_ack_gaps.lost += !it->delivered_on_time;
+    }
+  }
+  // The tentative numerator and denominator represent the same send-time
+  // window. A hole retained until its deadline must not outweigh recent ACKs.
+  for (auto it = ack_gap_origins_.rbegin(); it != ack_gap_origins_.rend(); ++it) {
+    if (!AtCurrentRate(*it) || rate_controller_internal::Elapsed(now, *it, window)) {
+      break;
+    }
+    ++result.with_ack_gaps.count;
+    ++result.with_ack_gaps.lost;
+    result.has_ack_gaps = true;
+  }
+  if (result.confirmed.count < config_.min_samples &&
+      recent_rate_outcomes_.size() == config_.min_samples) {
+    result.confirmed = {recent_rate_outcomes_.size(), static_cast<std::size_t>(
+        std::count(recent_rate_outcomes_.begin(), recent_rate_outcomes_.end(), false))};
+  }
+  for (auto it = current_rate_unconfirmed_.rbegin(); it != current_rate_unconfirmed_.rend(); ++it) {
+    if (rate_controller_internal::Elapsed(now, *it, window)) {
+      break;
+    }
+    ++result.unconfirmed;
+  }
+  return result;
+}
+
+void RateController::RateChanged(TimePoint now) {
+  last_rate_change_at_ = now;
+  recent_rate_outcomes_.clear();
+  current_rate_unconfirmed_.clear();
+  metrics_.current_rate_samples = 0;
+  metrics_.waiting_for_loss_sample = loss_validation_window_.has_value();
+  loss_headroom_since_.reset();
+  healthy_intervals_ = 0;
+}
+
+bool RateController::TryLossProbe(TimePoint now, std::uint32_t step_basis_points) {
+  auto const step = std::max<std::uint64_t>(1, metrics_.rate * step_basis_points / 10000U);
+  auto next = std::min(config_.max_rate_bytes_per_second, metrics_.rate + step);
+  if (failed_loss_rate_ && rate_controller_internal::Elapsed(
+                               now, failed_loss_rate_->observed_at,
+                               std::max(*loss_validation_window_, Duration{3s}))) {
+    failed_loss_rate_.reset();
+  }
+  if (failed_loss_rate_) {
+    // Search between the current rate and the recently rejected one. Keep
+    // testing for recovery once the old congestion evidence has aged out.
+    if (failed_loss_rate_->rate <= metrics_.rate) {
+      return false;
+    }
+    next = std::min(next, metrics_.rate + (failed_loss_rate_->rate - metrics_.rate) / 2);
+  }
+  if (next == metrics_.rate) {
+    return false;
+  }
+  rate_before_loss_probe_ = metrics_.rate;
+  metrics_.rate = next;
+  loss_validation_window_ = metrics_.effective_loss_window;
+  RateChanged(now);
+  return true;
 }
 
 void RateController::ObserveLatency(Duration latency,
@@ -176,6 +281,9 @@ void RateController::ObserveLatency(Duration latency,
   auto middle = delays.begin() + static_cast<std::ptrdiff_t>(delays.size() / 2);
   std::nth_element(delays.begin(), middle, delays.end());
   metrics_.base_latency = *middle;
+  if (!config_.control_latency) {
+    return;
+  }
   auto const fresh_origin =
       !sent_at || (*sent_at >= path_started_at_ &&
                    (!last_decrease_at_ || *sent_at > *last_decrease_at_));
@@ -228,14 +336,24 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
   latest_time_ = std::max(latest_time_, now);
   last_feedback_at_ = now;
   metrics_.rtt = rtt;
+  if (config_.auto_loss_window && rtt != Duration::zero()) {
+    auto const previous = std::uint64_t{smoothed_feedback_rtt_.count()};
+    smoothed_feedback_rtt_ = previous == 0 ? rtt : Duration{static_cast<Duration::rep>(
+        (7 * previous + rtt.count()) / 8)};
+  }
   metrics_.feedback_stale = false;
   stale_reduced_ = false;
   feedback_timeout_pending_ = false;
   RefreshConstraints(last_queue_age_);
 }
 
+void RateController::AcknowledgeSentAt(TimePoint sent_at) {
+  latest_acknowledged_send_ = std::max(latest_acknowledged_send_, sent_at);
+}
+
 void RateController::Update(TimePoint now, Duration local_queue_age,
-                            bool lower_blocked, bool sender_active) {
+                            bool lower_blocked, bool sender_active,
+                            std::optional<TimePoint> newest_in_flight) {
   if (!valid_) {
     return;
   }
@@ -274,11 +392,9 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   }
   auto const new_outcomes = outcome_generation_ != evaluated_generation_;
   evaluated_generation_ = outcome_generation_;
-  auto const new_losses = loss_generation_ != evaluated_loss_generation_;
-  evaluated_loss_generation_ = loss_generation_;
 
-  auto const queue_overdue =
-      lower_blocked && local_queue_age > config_.DatagramLifetime();
+  auto const queue_overdue = config_.control_latency && lower_blocked &&
+                             local_queue_age > config_.DatagramLifetime();
   auto const queue_grew =
       queue_overdue && local_queue_age > last_reduced_queue_age_;
   if (!queue_overdue) {
@@ -290,32 +406,80 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
        (metrics_.percentile_latency > config_.latency_target &&
         !percentile_path_has_headroom_));
   pending_latency_violation_ = false;
-  auto const loss_over_target =
-      metrics_.window_samples >= config_.min_samples &&
-      window_lost_packets_ * 1000ULL >
-          config_.max_loss_per_mille *
-              static_cast<std::uint64_t>(metrics_.window_samples);
-
   if (metrics_.feedback_stale || feedback_timeout_pending_) {
     healthy_intervals_ = 0;
+    loss_headroom_since_.reset();
     if (feedback_timeout_pending_) {
+      auto const previous_rate = metrics_.rate;
       DecreaseRate(2);
-      last_decrease_at_ = now;
-      last_rate_change_at_ = now;
+      rate_before_loss_probe_.reset();
+      if (metrics_.rate < previous_rate) {
+        last_decrease_at_ = now;
+        RateChanged(now);
+      }
       stale_reduced_ = true;
       feedback_timeout_pending_ = false;
     }
     return;
   }
-  auto const fresh_loss =
-      latest_loss_origin_ && *latest_loss_origin_ >= path_started_at_ &&
-      (!last_decrease_at_ || *latest_loss_origin_ > *last_decrease_at_);
-  if (queue_grew || new_latency_violation ||
-      (new_losses && loss_over_target && fresh_loss)) {
-    DecreaseRate(5);  // Reduce by 20%, no more than once per control interval.
-    // Only actual congestion can make the observed delivery rate a cap. Using
-    // it unconditionally would shrink an application-limited stream forever.
-    if ((queue_grew || (new_losses && loss_over_target && fresh_loss)) &&
+
+  // Repeated receipt pages can keep feedback alive while acknowledging only
+  // old packets. Bound the age of outstanding traffic sent under the current
+  // allowance, without penalizing a paused or application-limited sender.
+  auto const progress_origin = std::max({latest_acknowledged_send_, last_rate_change_at_,
+                                         feedback_expected_since_.value_or(now)});
+  auto const progress_timeout = std::max(config_.feedback_timeout,
+                                        std::min(config_.loss_window, Duration{1s}));
+  if (sender_active && newest_in_flight && metrics_.rate > config_.min_rate_bytes_per_second &&
+      rate_controller_internal::Elapsed(*newest_in_flight, progress_origin, progress_timeout)) {
+    if (rate_before_loss_probe_) {
+      metrics_.rate = *rate_before_loss_probe_;
+      rate_before_loss_probe_.reset();
+    } else {
+      DecreaseRate(2);
+    }
+    ++metrics_.ack_progress_backoffs;
+    loss_validation_window_ = metrics_.effective_loss_window;
+    last_decrease_at_ = now;
+    RateChanged(now);
+    return;
+  }
+  auto const samples = LossAtCurrentRate(now);
+  auto const loss_limit = config_.LossLimitBasisPoints();
+  auto validation_period = loss_validation_window_.value_or(Duration::zero());
+  if (rate_before_loss_probe_) {
+    // A probe can finish earlier than a backoff period if several feedback
+    // rounds have elapsed at the higher rate and enough samples are in hand.
+    auto const feedback_round = std::max(config_.control_interval, metrics_.rtt);
+    if (feedback_round < validation_period / 3) {
+      validation_period = feedback_round * 3;
+    }
+  }
+  auto const assessment_due = !loss_validation_window_ ||
+      rate_controller_internal::Elapsed(now, last_rate_change_at_, validation_period);
+  auto const confirmed_enough = samples.confirmed.count >= config_.min_samples;
+  metrics_.current_rate_samples = samples.confirmed.count;
+  metrics_.waiting_for_loss_sample = loss_validation_window_ &&
+                                     (!assessment_due || !confirmed_enough);
+  auto const can_reduce = assessment_due && metrics_.rate > config_.min_rate_bytes_per_second;
+  auto const loss_backoff = can_reduce && confirmed_enough && samples.confirmed.Exceeds(loss_limit);
+  auto const early_backoff = can_reduce && samples.has_ack_gaps &&
+      samples.with_ack_gaps.count >= config_.min_samples && samples.with_ack_gaps.Exceeds(loss_limit);
+  auto const with_unconfirmed = LossSamples{samples.confirmed.count + samples.unconfirmed,
+                                            samples.confirmed.lost + samples.unconfirmed};
+  auto const unconfirmed_backoff = can_reduce && samples.unconfirmed != 0 &&
+      with_unconfirmed.count >= config_.min_samples && with_unconfirmed.Exceeds(loss_limit);
+  if (queue_grew || new_latency_violation || loss_backoff || early_backoff || unconfirmed_backoff) {
+    auto const previous_rate = metrics_.rate;
+    if (rate_before_loss_probe_ && !queue_grew && !new_latency_violation) {
+      metrics_.rate = *rate_before_loss_probe_;
+    } else {
+      DecreaseRate(5);
+    }
+    rate_before_loss_probe_.reset();
+    // A low instantaneous ACK rate during a burst is not a capacity estimate.
+    // Keep tentative loss responses bounded to one rate step.
+    if ((queue_grew || (loss_backoff && !loss_validation_window_)) &&
         delivery_rate_from_backlog_ && delivery_rate_at_ &&
         !rate_controller_internal::Elapsed(now, *delivery_rate_at_,
                                            config_.feedback_timeout)) {
@@ -324,21 +488,31 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
       metrics_.rate = std::max(config_.min_rate_bytes_per_second,
                                std::min(metrics_.rate, drain_rate));
     }
-    last_decrease_at_ = now;
-    last_rate_change_at_ = now;
-    last_reduced_queue_age_ = local_queue_age;
-    healthy_intervals_ = 0;
+    if (metrics_.rate < previous_rate) {
+      if (early_backoff) {
+        ++metrics_.ack_gap_backoffs;
+      }
+      if (unconfirmed_backoff && !loss_backoff && !early_backoff) {
+        ++metrics_.unconfirmed_backoffs;
+      }
+      if (loss_backoff || early_backoff || unconfirmed_backoff) {
+        loss_validation_window_ = metrics_.effective_loss_window;
+        failed_loss_rate_ = FailedLossRate{previous_rate, now};
+      }
+      last_decrease_at_ = now;
+      last_reduced_queue_age_ = local_queue_age;
+      RateChanged(now);
+    }
     return;
   }
 
-  auto const loss_margin =
-      std::max<std::uint32_t>(1, config_.max_loss_per_mille / 5);
-  auto const safe_loss_limit = config_.max_loss_per_mille > loss_margin
-                                   ? config_.max_loss_per_mille - loss_margin
-                                   : 0;
-  auto const healthy_loss =
-      window_lost_packets_ * 1000ULL <=
-      safe_loss_limit * static_cast<std::uint64_t>(metrics_.window_samples);
+  // Keep the existing probe margin for thresholds divisible by one per mille.
+  auto const loss_margin = loss_limit % 10 == 0
+                               ? 10 * std::max(1U, loss_limit / 50)
+                               : std::max(1U, loss_limit / 5);
+  auto const safe_loss_limit = loss_limit > loss_margin ? loss_limit - loss_margin : 0;
+  auto const healthy_loss = !samples.confirmed.Exceeds(safe_loss_limit) &&
+                            !samples.with_ack_gaps.Exceeds(safe_loss_limit);
   auto const stable_above_target =
       delay_samples_.size() >= config_.min_samples &&
       metrics_.base_latency > config_.latency_target &&
@@ -356,9 +530,52 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
                 (metrics_.window_max_latency.count() <= headroom_limit &&
                  latest_latency_.count() <= headroom_limit);
 
-  if (!sender_active || !healthy_loss || !healthy_delay || !new_outcomes ||
+  if (!healthy_loss || (config_.control_latency && !healthy_delay) ||
       lower_blocked || metrics_.history_limited ||
       metrics_.feedback_incomplete) {
+    healthy_intervals_ = 0;
+    loss_headroom_since_.reset();
+    return;
+  }
+  if (loss_validation_window_) {
+    // A lower rate can be healthy while delayed results from the overload
+    // still arrive. They cannot trigger a second cut, but do preclude a probe
+    // until the configured recent history is back within the budget.
+    auto const recent_losses = std::count_if(outcomes_.begin(), outcomes_.end(),
+        [](Outcome const& outcome) { return !outcome.delivered_on_time; });
+    if (LossSamples{outcomes_.size(), static_cast<std::size_t>(recent_losses)}.Exceeds(safe_loss_limit)) {
+      loss_headroom_since_.reset();
+      return;
+    }
+    if (metrics_.waiting_for_loss_sample || !new_outcomes) {
+      if (outcomes_.empty() || rate_controller_internal::Elapsed(
+                                   now, outcomes_.back().completed_at, *loss_validation_window_)) {
+        loss_headroom_since_.reset();
+      }
+      return;
+    }
+    // Limit the size of clean probes for tighter loss budgets. Even a fully
+    // utilized path might drop a fraction of the traffic added by a probe.
+    auto const clean_step = std::clamp(loss_limit * 5U, 50U, 2500U);
+    if (rate_before_loss_probe_ && samples.confirmed.lost == 0 &&
+        !samples.has_ack_gaps && TryLossProbe(now, clean_step)) {
+      // Clean, validated probes can recover an improved path quickly. Any
+      // unsuccessful probe rolls back this step without another large cut.
+      return;
+    }
+    if (!loss_headroom_since_) {
+      loss_headroom_since_ = now;
+      rate_before_loss_probe_.reset();
+    }
+    // Leave time for a complete validation window at the accepted rate before
+    // making another small probe. A failed probe restores the accepted rate.
+    if (rate_controller_internal::Elapsed(now, *loss_headroom_since_,
+                                          std::max(*loss_validation_window_, Duration{1s}))) {
+      TryLossProbe(now, std::min(clean_step, 500U));
+    }
+    return;
+  }
+  if (!sender_active || !new_outcomes) {
     healthy_intervals_ = 0;
     return;
   }
@@ -372,17 +589,20 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     // cannot grow.
     auto const probe_interval = config_.control_interval;
     if (metrics_.window_samples != 0 && window_lost_packets_ == 0 &&
+        metrics_.rate < config_.max_rate_bytes_per_second &&
         rate_controller_internal::Elapsed(now, last_rate_change_at_,
                                           probe_interval)) {
       IncreaseRate(5);
-      last_rate_change_at_ = now;
+      RateChanged(now);
     }
     return;
   }
   if (++healthy_intervals_ >= 2) {
-    IncreaseRate();
-    last_rate_change_at_ = now;
     healthy_intervals_ = 0;
+    if (metrics_.rate < config_.max_rate_bytes_per_second) {
+      IncreaseRate();
+      RateChanged(now);
+    }
   }
 }
 
@@ -392,19 +612,26 @@ void RateController::ResetPath(TimePoint now) {
   truncated_through_.reset();
   latest_uncertain_at_.reset();
   last_decrease_at_.reset();
-  latest_loss_origin_.reset();
+  ack_gap_origins_.clear();
+  current_rate_unconfirmed_.clear();
+  loss_validation_window_.reset();
+  loss_headroom_since_.reset();
+  rate_before_loss_probe_.reset();
+  failed_loss_rate_.reset();
+  recent_rate_outcomes_.clear();
   metrics_ = RateControllerMetrics{};
   metrics_.rate = valid_ ? config_.initial_rate_bytes_per_second : 0;
+  metrics_.effective_loss_window = config_.loss_window;
+  smoothed_feedback_rtt_ = Duration::zero();
   latest_time_ = now;
   path_started_at_ = now;
   last_control_at_ = now;
   last_feedback_at_ = now;
+  latest_acknowledged_send_ = now;
   last_rate_change_at_ = now;
   feedback_expected_since_ = now;
   outcome_generation_ = 0;
   evaluated_generation_ = 0;
-  loss_generation_ = 0;
-  evaluated_loss_generation_ = 0;
   stale_reduced_ = false;
   feedback_timeout_pending_ = false;
   healthy_intervals_ = 0;
@@ -495,9 +722,25 @@ void RateController::TrimHistory(TimePoint now) {
 
 void RateController::RefreshWindow(TimePoint now) {
   TrimHistory(now);
-  metrics_.history_limited = truncated_through_.has_value();
-  metrics_.feedback_incomplete = latest_uncertain_at_.has_value();
-  metrics_.window_samples = outcomes_.size();
+  auto window = config_.loss_window;
+  auto begin = outcomes_.begin();
+  if (config_.auto_loss_window && smoothed_feedback_rtt_ != Duration::zero()) {
+    auto const desired = std::max<std::uint64_t>(
+        config_.feedback_timeout.count(), 8ULL * smoothed_feedback_rtt_.count());
+    window = Duration{static_cast<Duration::rep>(
+        std::min<std::uint64_t>(window.count(), desired))};
+    begin = std::partition_point(begin, outcomes_.end(), [now, window](auto const& outcome) {
+      return rate_controller_internal::Elapsed(now, outcome.completed_at, window);
+    });
+  }
+  metrics_.effective_loss_window = window;
+  metrics_.history_limited = truncated_through_ &&
+      !rate_controller_internal::Elapsed(now, *truncated_through_, window);
+  metrics_.feedback_incomplete = latest_uncertain_at_ &&
+      !rate_controller_internal::Elapsed(now, *latest_uncertain_at_, window);
+  auto const samples = static_cast<std::size_t>(outcomes_.end() - begin);
+  history_changed_ |= metrics_.window_samples != samples;
+  metrics_.window_samples = samples;
   metrics_.window_valid = metrics_.window_samples >= config_.min_samples &&
                           !metrics_.history_limited &&
                           !metrics_.feedback_incomplete;
@@ -510,7 +753,8 @@ void RateController::RefreshWindow(TimePoint now) {
   metrics_.window_delivered_bytes = 0;
   metrics_.window_max_latency = Duration::zero();
   window_lost_packets_ = 0;
-  for (auto const& outcome : outcomes_) {
+  for (auto it = begin; it != outcomes_.end(); ++it) {
+    auto const& outcome = *it;
     if (outcome.delivered_on_time) {
       metrics_.window_delivered_bytes = rate_controller_internal::SaturatingAdd(
           metrics_.window_delivered_bytes, outcome.payload_bytes);
@@ -533,8 +777,8 @@ void RateController::RefreshWindow(TimePoint now) {
 void RateController::RefreshConstraints(Duration local_queue_age) {
   auto const observed_loss_over_target =
       metrics_.window_samples != 0 &&
-      window_lost_packets_ * 1000ULL >
-          config_.max_loss_per_mille *
+      window_lost_packets_ * 10000ULL >
+          config_.LossLimitBasisPoints() *
               static_cast<std::uint64_t>(metrics_.window_samples);
   auto const delay_over_target =
       config_.latency_target_percentile
@@ -544,7 +788,8 @@ void RateController::RefreshConstraints(Duration local_queue_age) {
                 local_queue_age > config_.latency_target;
   metrics_.constraints_unmet = metrics_.feedback_stale ||
                                metrics_.feedback_incomplete ||
-                               observed_loss_over_target || delay_over_target;
+                               observed_loss_over_target ||
+                               (config_.control_latency && delay_over_target);
 }
 
 void RateController::DecreaseRate(std::uint64_t divisor) {

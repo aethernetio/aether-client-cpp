@@ -181,8 +181,10 @@ void test_SuccessesDoNotReapplyOldLossReduction() {
                    config.max_loss_per_mille);
   TEST_ASSERT_TRUE(controller.metrics().constraints_unmet);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
-  // A genuinely new lost datagram can trigger the next congestion response.
+  // Check the reduced rate using a new set of samples, without old losses.
   RecordBatch(controller, 400, 20, 1);
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 51200);
+  RecordBatch(controller, 1100, 20, 6);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() == 40960);
 }
 
@@ -201,6 +203,26 @@ void test_TemporalWindowExpiresAtExactBoundary() {
   controller.Update(At(1500), Duration::zero());
   TEST_ASSERT_TRUE(controller.metrics().window_samples == 0);
   TEST_ASSERT_FALSE(controller.metrics().window_valid);
+}
+
+void test_AutoWindowCanExpandIntoRetainedHistory() {
+  Config config;
+  config.loss_window = Duration{3s};
+  config.auto_loss_window = true;
+  config.min_samples = 1;
+  RateController controller{config, At(0)};
+  controller.RecordOutcome(At(0), 100, false, Duration{10ms});
+  controller.RecordOutcome(At(700), 100, true, Duration{10ms});
+  controller.FeedbackReceived(At(800), Duration{20ms});
+  controller.Update(At(800), Duration::zero());
+  TEST_ASSERT_EQUAL_UINT32(500000, controller.metrics().effective_loss_window.count());
+  TEST_ASSERT_TRUE(controller.metrics().window_samples == 1);
+
+  controller.FeedbackReceived(At(801), Duration{1s});
+  controller.Update(At(801), Duration::zero());
+  TEST_ASSERT_TRUE(controller.metrics().effective_loss_window > Duration{801ms});
+  TEST_ASSERT_TRUE(controller.metrics().window_samples == 2);
+  TEST_ASSERT_EQUAL_UINT32(500, controller.metrics().window_loss_per_mille);
 }
 
 void test_WindowLengthChangesHistoryAndDecision() {
@@ -299,7 +321,7 @@ void test_PercentileSeparatesProducerQueueFromPathCongestion() {
   TEST_ASSERT_TRUE(controller.metrics().latest_latency == 10ms);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > 64000);
   auto const previous = controller.rate_bytes_per_second();
-  RecordBatch(controller, 300, 0, 10);
+  RecordBatch(controller, 300, 0, 20);
   TEST_ASSERT_TRUE(controller.rate_bytes_per_second() < previous);
 }
 
@@ -500,7 +522,7 @@ void test_ZeroLossTargetAndExactFractionComparison() {
   RecordBatch(zero_loss_controller, 100, 40);
   RecordBatch(zero_loss_controller, 200, 40);
   TEST_ASSERT_TRUE(zero_loss_controller.rate_bytes_per_second() == 67200);
-  RecordBatch(zero_loss_controller, 300, 0, 1);
+  RecordBatch(zero_loss_controller, 300, 19, 1);
   TEST_ASSERT_TRUE(zero_loss_controller.metrics().constraints_unmet);
   TEST_ASSERT_TRUE(zero_loss_controller.rate_bytes_per_second() == 53760);
 
@@ -511,6 +533,131 @@ void test_ZeroLossTargetAndExactFractionComparison() {
       48, fractional_controller.metrics().window_loss_per_mille);
   TEST_ASSERT_TRUE(fractional_controller.metrics().constraints_unmet);
   TEST_ASSERT_TRUE(fractional_controller.rate_bytes_per_second() == 51200);
+}
+
+void test_LossOnlyUsesAnExactBasisPointTarget() {
+  Config config;
+  config.control_latency = false;
+  config.max_loss_basis_points = 1;
+  config.max_history_packets = 11000;
+  RateController at_limit{config, At(0)};
+  at_limit.ObserveLatency(300ms);
+  RecordBatch(at_limit, 100, 9999, 1, 300ms);
+  TEST_ASSERT_FALSE(at_limit.metrics().constraints_unmet);
+  TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                          at_limit.rate_bytes_per_second());
+
+  RateController above_limit{config, At(0)};
+  RecordBatch(above_limit, 100, 9998, 1);
+  TEST_ASSERT_TRUE(above_limit.metrics().constraints_unmet);
+  TEST_ASSERT_TRUE(above_limit.rate_bytes_per_second() <
+                   config.initial_rate_bytes_per_second);
+}
+
+void test_AckGapStopsProbingBeforeItIsFinalLoss() {
+  Config config;
+  config.max_loss_per_mille = 10;
+  RateController controller{config, At(0)};
+  RecordBatch(controller, 100, 20);
+  RecordBatch(controller, 200, 20);
+  auto const raised_rate = controller.rate_bytes_per_second();
+  controller.RecordAckGap(At(210));
+  RecordBatch(controller, 300, 20);
+  auto const restrained_rate = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(restrained_rate < raised_rate);
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_gap_backoffs);
+  TEST_ASSERT_EQUAL_UINT64(0, controller.metrics().total_lost_packets);
+
+  RecordBatch(controller, 400, 10);
+  RecordBatch(controller, 500, 10);
+  TEST_ASSERT_EQUAL_UINT64(restrained_rate, controller.rate_bytes_per_second());
+  controller.ResolveAckGap(At(210));
+  for (std::uint32_t now = 600; now <= 2300; now += 100) {
+    RecordBatch(controller, now, 20);
+    if (now < 2300) {
+      TEST_ASSERT_EQUAL_UINT64(restrained_rate, controller.rate_bytes_per_second());
+    }
+  }
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > restrained_rate);
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_gap_backoffs);
+}
+
+void test_FailingLossProbeReturnsToValidatedRate() {
+  Config config;
+  config.loss_window = 500ms;
+  RateController controller{config, At(0)};
+  RecordBatch(controller, 100, 16, 4);
+  auto const stable_rate = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(stable_rate < config.initial_rate_bytes_per_second);
+  for (std::uint32_t now = 200; now <= 1600; now += 100) {
+    RecordBatch(controller, now, 20);
+    if (now < 1600) {
+      TEST_ASSERT_EQUAL_UINT64(stable_rate, controller.rate_bytes_per_second());
+    }
+  }
+  auto const probe = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(probe > stable_rate);
+  for (std::uint32_t now = 1700; now <= 1900; now += 100) {
+    RecordBatch(controller, now, 17, 3);
+    if (now < 1900) {
+      TEST_ASSERT_EQUAL_UINT64(probe, controller.rate_bytes_per_second());
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT64(stable_rate, controller.rate_bytes_per_second());
+}
+
+void test_OldAckGapsDoNotInflateRecentLoss() {
+  Config config;
+  config.max_loss_per_mille = 10;
+  RateController controller{config, At(0)};
+  controller.RecordAckGap(At(50));
+  RecordBatch(controller, 1200, 20);
+  TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().pending_ack_gaps);
+  TEST_ASSERT_EQUAL_UINT64(0, controller.metrics().ack_gap_backoffs);
+  TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                          controller.rate_bytes_per_second());
+  controller.ResolveAckGap(At(50));
+}
+
+void test_TightLossTargetLimitsSuccessiveProbeSizes() {
+  Config config;
+  config.loss_window = 500ms;
+  config.max_loss_basis_points = 10;
+  RateController controller{config, At(0)};
+  RecordBatch(controller, 100, 16, 4);
+  auto const reduced = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(reduced < config.initial_rate_bytes_per_second);
+  for (std::uint32_t now = 200; now <= 1600; now += 100) {
+    RecordBatch(controller, now, 20);
+  }
+  auto const probe = controller.rate_bytes_per_second();
+  TEST_ASSERT_EQUAL_UINT64(reduced + reduced / 200, probe);
+  for (std::uint32_t now = 1700; now <= 1900; now += 100) {
+    RecordBatch(controller, now, 20);
+  }
+  TEST_ASSERT_EQUAL_UINT64(probe + probe / 200,
+                           controller.rate_bytes_per_second());
+}
+
+void test_RecentLossBudgetBlocksProbesWithoutRepeatingTheCut() {
+  Config config;
+  config.loss_window = 500ms;
+  RateController controller{config, At(0)};
+  RecordBatch(controller, 100, 16, 4);
+  auto const reduced = controller.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(reduced < config.initial_rate_bytes_per_second);
+  for (std::uint32_t now = 200; now <= 3000; now += 100) {
+    if (now == 1500) {
+      for (int i = 0; i < 40; ++i) {
+        controller.RecordOutcome(At(now), 100, false, Duration::zero(), At(50));
+      }
+    }
+    RecordBatch(controller, now, 20);
+    if (now < 3000) {
+      TEST_ASSERT_EQUAL_UINT64(reduced, controller.rate_bytes_per_second());
+    }
+  }
+  TEST_ASSERT_TRUE(controller.rate_bytes_per_second() > reduced);
 }
 
 void test_RateBoundsAndResetPath() {
@@ -568,6 +715,12 @@ void test_TimeAndByteCounterOverflowEdges() {
 
 int test_rate_controller() {
   UNITY_BEGIN();
+  RUN_TEST(ae::test_rate_controller::test_LossOnlyUsesAnExactBasisPointTarget);
+  RUN_TEST(ae::test_rate_controller::test_AckGapStopsProbingBeforeItIsFinalLoss);
+  RUN_TEST(ae::test_rate_controller::test_FailingLossProbeReturnsToValidatedRate);
+  RUN_TEST(ae::test_rate_controller::test_OldAckGapsDoNotInflateRecentLoss);
+  RUN_TEST(ae::test_rate_controller::test_TightLossTargetLimitsSuccessiveProbeSizes);
+  RUN_TEST(ae::test_rate_controller::test_RecentLossBudgetBlocksProbesWithoutRepeatingTheCut);
   RUN_TEST(ae::test_rate_controller::test_ValidateConfiguration);
   RUN_TEST(ae::test_rate_controller::
                test_EmptyWindowAndFeedbackAreNotDeliveryEvidence);
@@ -577,6 +730,7 @@ int test_rate_controller() {
   RUN_TEST(
       ae::test_rate_controller::test_OldLossSamplesDoNotRepeatedlyCollapseRate);
   RUN_TEST(ae::test_rate_controller::test_TemporalWindowExpiresAtExactBoundary);
+  RUN_TEST(ae::test_rate_controller::test_AutoWindowCanExpandIntoRetainedHistory);
   RUN_TEST(
       ae::test_rate_controller::test_SuccessesDoNotReapplyOldLossReduction);
   RUN_TEST(

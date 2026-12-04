@@ -141,6 +141,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     TimePoint sent_at;
     bool on_time{false};
     bool confirmed_missing{false};
+    bool ack_gap{false};
+    bool reported_gap{false};
     Duration latency{0};
     Duration path_latency{0};
     std::size_t wire_bytes{0};
@@ -191,6 +193,10 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   void ResetPath() {
     path_started_at_ = clock();
     controller.ResetPath(path_started_at_);
+    for (auto& flight : flights) {
+      flight.ack_gap = false;
+      flight.reported_gap = false;
+    }
     if (flights.empty() && Queued() == 0) {
       controller.Update(path_started_at_, Duration{0}, false, false);
     }
@@ -277,6 +283,9 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       slot.busy = false;
     }
     lower = nullptr;
+    for (auto& flight : flights) {
+      FinishFlight(flight);
+    }
     flights.clear();
     flight_credit = 0;
     // Keep the deduplication/session history across carrier relinks. Changing
@@ -363,7 +372,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       controller.RecordOutcome(now, bytes, status == Status::kDelivered,
                                path_latency, sent_at);
     } else if (status == Status::kUnconfirmed) {
-      controller.RecordUnconfirmed(now);
+      controller.RecordUnconfirmed(now, sent_at);
     }
     switch (status) {
       case Status::kDelivered:
@@ -413,6 +422,14 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
   }
 
+  void FinishFlight(Flight& flight) {
+    ReleaseCredit(flight);
+    if (flight.ack_gap) {
+      flight.ack_gap = false;
+      controller.ResolveAckGap(flight.sent_at);
+    }
+  }
+
   void Submit(DataBuffer wire, PendingWrite* write, TimePoint now) {
     auto const epoch = link_epoch;
     auto const bytes = wire.size();
@@ -424,7 +441,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
             std::find_if(flights.begin(), flights.end(),
                          [seq](auto const& f) { return f.sequence == seq; });
         if (it != flights.end()) {
-          ReleaseCredit(*it);
+          FinishFlight(*it);
           auto const f = *it;
           flights.erase(it);
           Outcome(f.message_sequence, f.size, Status::kLocalFailure,
@@ -487,7 +504,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
               if (it != flights.end()) {
                 auto const size = it->size;
                 auto const message_sequence = it->message_sequence;
-                ReleaseCredit(*it);
+                FinishFlight(*it);
                 flights.erase(it);
                 auto const now = clock();
                 auto const status = pending_write->cancelled
@@ -547,7 +564,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     }
     auto const had_flights = !flights.empty();
     while (!flights.empty() && flights.front().mature_at <= now) {
-      ReleaseCredit(flights.front());
+      FinishFlight(flights.front());
       auto const f = flights.front();
       flights.pop_front();
       Outcome(f.message_sequence, f.size,
@@ -568,7 +585,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     if (!sender_active) {
       measurement_saw_idle_ = true;
     }
-    controller.Update(now, queue_age, false, sender_active);
+    controller.Update(now, queue_age, false, sender_active,
+                      flights.empty() ? std::nullopt : std::optional{flights.back().sent_at});
 
     bool submitted = false;
     if (FreeSlot() != nullptr && lower->stream_info().is_writable &&
@@ -808,11 +826,19 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         // for the normal deadline; this is not a final loss classification.
         if (new_report && f.sequence < feedback.largest_sequence) {
           auto const behind = feedback.largest_sequence - f.sequence;
-          if (behind >= config.max_in_flight_packets ||
-              (rtt != Duration::zero() && covered &&
-               now - f.sent_at >= reorder_wait)) {
+          auto const past_receipt_window = behind >= config.max_in_flight_packets;
+          auto const aged_gap = rtt != Duration::zero() && covered &&
+                                now - f.sent_at >= reorder_wait;
+          if (past_receipt_window || aged_gap) {
             ReleaseCredit(f);
+            if (config.react_to_ack_gaps && !f.ack_gap &&
+                f.sent_at >= path_started_at_ &&
+                (aged_gap || (f.reported_gap && now - f.sent_at >= reorder_wait))) {
+              f.ack_gap = true;
+              controller.RecordAckGap(f.sent_at);
+            }
           }
+          f.reported_gap |= covered;
         }
         if (missing_reported &&
             local_report >=
@@ -856,8 +882,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
           controller.ObserveLatency(f.path_latency, f.sent_at, f.latency);
         }
       }
-      ReleaseCredit(f);
+      FinishFlight(f);
       confirmed.splice(confirmed.end(), flights, current);
+    }
+    if (!confirmed.empty()) {
+      controller.AcknowledgeSentAt(confirmed.back().sent_at);
     }
     if (!delivery_measurement_at_) {
       delivery_measurement_at_ = now;
