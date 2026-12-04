@@ -157,6 +157,34 @@ void test_IdleStreamStartsAndResumesAtItsPreviousRate() {
   }
 }
 
+void test_ReceiveGapReducesRateBeforeDatagramDeadline() {
+  for (bool enabled : {false, true}) {
+    Config config;
+    config.latency_target = 1s;
+    config.min_samples = 1;
+    config.react_to_ack_gaps = enabled;
+    Pair pair{config};
+    EmulatedDatagramProfile profile;
+    profile.loss_per_mille = 1000;
+    pair.network.SetProfile(0, profile);
+    pair.first.Write(DataBuffer{1});
+    pair.Run(10);
+    profile.loss_per_mille = 0;
+    pair.network.SetProfile(0, profile);
+    pair.first.Write(DataBuffer{2});
+    pair.Run(190);
+
+    TEST_ASSERT_EQUAL(1, pair.received.size());
+    TEST_ASSERT_EQUAL(0, pair.first.statistics().lost);
+    TEST_ASSERT_EQUAL(enabled, pair.first.metrics().pending_ack_gaps);
+    TEST_ASSERT_EQUAL_UINT64(enabled, pair.first.metrics().ack_gap_backoffs);
+    TEST_ASSERT_EQUAL(enabled, pair.first.rate_bytes_per_second() <
+                                   config.initial_rate_bytes_per_second);
+    pair.Run(1600);
+    TEST_ASSERT_EQUAL(0, pair.first.metrics().pending_ack_gaps);
+  }
+}
+
 void test_DuplicatesAndReorderingDoNotDuplicateMessages() {
   Pair pair;
   EmulatedDatagramProfile profile;
@@ -271,6 +299,8 @@ void test_ReportedHolesDoNotExhaustSendCreditForTheWholeDeadline() {
   config.latency_target = 10s;
   config.max_in_flight_packets = 32;
   config.initial_rate_bytes_per_second = 900000;
+  // Keep pressure on the credit window despite intentional burst loss.
+  config.min_rate_bytes_per_second = config.initial_rate_bytes_per_second;
   Pair pair{config};
   EmulatedDatagramProfile link;
   link.delay = 4ms;
@@ -466,6 +496,44 @@ void test_RateRespondsToCapacityDropAndRecovery() {
   TEST_ASSERT_EQUAL(0, pair.context.sched.overflow_counter());
 }
 
+void test_SustainedOverloadConvergesToTheLossTarget() {
+  Config config;
+  config.control_latency = false;
+  config.latency_target = 2s;
+  config.initial_rate_bytes_per_second = 300000;
+  config.max_queue_packets = 16;
+  Pair pair{config};
+  EmulatedDatagramProfile link;
+  link.bytes_per_second = 100000;
+  link.queue_bytes = 4800;
+  pair.network.SetProfile(0, link);
+
+  auto run = [&](unsigned duration_ms, std::uint8_t marker) {
+    std::size_t admitted = 0;
+    for (unsigned ms = 0; ms < duration_ms; ++ms) {
+      if (pair.first.stream_info().is_writable) {
+        pair.first.Write(DataBuffer(800, marker));
+        ++admitted;
+      }
+      pair.Step();
+    }
+    return admitted;
+  };
+  run(20000, 1);
+  auto const measured = run(8000, 2);
+  pair.Run(3000);
+  auto const delivered = static_cast<std::size_t>(std::count_if(
+      pair.received.begin(), pair.received.end(), [](auto const& payload) {
+        return payload.front() == 2;
+      }));
+
+  TEST_ASSERT_TRUE(pair.network.stats(0).dropped_queue > 0);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT64(65000, delivered * 800 / 8);
+  TEST_ASSERT_TRUE(delivered <= measured);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT64(measured * config.max_loss_per_mille,
+                                   (measured - delivered) * 1000);
+}
+
 void test_RejectsOversizeAndMalformedWireData() {
   Pair pair;
   pair.first.Write(DataBuffer(2000, 1));
@@ -477,7 +545,10 @@ void test_RejectsOversizeAndMalformedWireData() {
 }
 
 void test_SeededRandomLossAndJitterHaveExactOutcomeAccounting() {
-  Pair pair;
+  Config config;
+  // Retain enough rate to transmit the entire fixed workload before expiry.
+  config.min_rate_bytes_per_second = config.initial_rate_bytes_per_second;
+  Pair pair{config};
   EmulatedDatagramProfile profile;
   profile.loss_per_mille = 150;
   profile.jitter = 8ms;
@@ -811,6 +882,7 @@ int test_adaptive_stream() {
   RUN_TEST(test_P2pAdaptiveRequiresAnActualLinkedUdpEndpoint);
   RUN_TEST(test_P2pAdaptiveRejectsTcpAndMixedRouteFailover);
   RUN_TEST(test_LocalSuccessDoesNotHideNetworkLoss);
+  RUN_TEST(test_ReceiveGapReducesRateBeforeDatagramDeadline);
   RUN_TEST(test_IdleStreamStartsAndResumesAtItsPreviousRate);
   RUN_TEST(test_DuplicatesAndReorderingDoNotDuplicateMessages);
   RUN_TEST(test_LateDataIsNotDeliveredToApplication);
@@ -825,6 +897,7 @@ int test_adaptive_stream() {
   RUN_TEST(test_BoundedQueueExpiresBlockedWrites);
   RUN_TEST(test_CancelAndUnlinkStopPendingWrites);
   RUN_TEST(test_RateRespondsToCapacityDropAndRecovery);
+  RUN_TEST(test_SustainedOverloadConvergesToTheLossTarget);
   RUN_TEST(test_RejectsOversizeAndMalformedWireData);
   RUN_TEST(test_SeededRandomLossAndJitterHaveExactOutcomeAccounting);
   RUN_TEST(test_DeliveryCallbackCanUnlink);

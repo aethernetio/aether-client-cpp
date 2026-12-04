@@ -39,6 +39,9 @@ struct Config {
   Duration feedback_timeout{500ms};
   // Pack repeated receipt statuses at the configured feedback interval.
   bool compact_feedback{true};
+  // In auto mode loss_window bounds the feedback-RTT-derived window and
+  // controls how much history is retained.
+  bool auto_loss_window{false};
   Duration control_interval{100ms};
   std::uint64_t initial_rate_bytes_per_second{64000};
   std::uint64_t min_rate_bytes_per_second{2000};
@@ -67,6 +70,14 @@ struct Config {
   // still be delivered up to one feedback_timeout beyond latency_target.
   // Without a percentile, latency_target remains the hard datagram lifetime.
   std::optional<std::uint32_t> latency_target_percentile{};
+  // Retain the datagram lifetime as a safety limit in loss-only mode.
+  bool control_latency{true};
+  bool react_to_ack_gaps{true};
+  std::optional<std::uint32_t> max_loss_basis_points{};
+
+  [[nodiscard]] std::uint32_t LossLimitBasisPoints() const {
+    return max_loss_basis_points.value_or(max_loss_per_mille * 10U);
+  }
 
   [[nodiscard]] Duration DatagramLifetime() const {
     return latency_target_percentile ? latency_target + feedback_timeout
@@ -79,10 +90,11 @@ struct Config {
     constexpr std::size_t kMaxPacketCount = 1U << 20U;
     constexpr auto kMaxRate =
         std::numeric_limits<std::uint64_t>::max() / 1000000U;
-    return max_loss_per_mille <= 1000 && loss_window > Duration::zero() &&
+    return max_loss_per_mille <= 1000 && LossLimitBasisPoints() <= 10000 &&
+           loss_window > Duration::zero() &&
            latency_target > Duration::zero() &&
            (!latency_target_percentile ||
-            (*latency_target_percentile >= 1 &&
+            (control_latency && *latency_target_percentile >= 1 &&
              *latency_target_percentile <= 100 &&
              latency_target <= Duration::max() - feedback_timeout)) &&
            feedback_interval > Duration::zero() &&
