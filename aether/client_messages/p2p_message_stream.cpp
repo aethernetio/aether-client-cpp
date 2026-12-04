@@ -232,9 +232,10 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
     throw std::invalid_argument(
         "Balanced Raw needs a return port and frame budget");
   }
-  auto& queue = binding_.resource ? *binding_.resource : client->send_queue();
+  auto& queue = binding_.resource ? *binding_.resource
+                                  : client->send_queue(!route_policy_.cloud);
 #else
-  auto& queue = client->send_queue();
+  auto& queue = client->send_queue(!route_policy_.cloud);
 #endif
   send_writable_sub_ = queue.writable_event().Subscribe([this] {
     if (!buffer_write_.is_buffer_on()) {
@@ -301,10 +302,10 @@ P2pStream::~P2pStream() {
   if (auto client = client_.Lock()) {
 #if AE_SUPPORT_RAW_BALANCER
     if (!raw_flow_) {
-      client->send_queue().Cancel(this);
+      client->send_queue(!route_policy_.cloud).Cancel(this);
     }
 #else
-    client->send_queue().Cancel(this);
+    client->send_queue(!route_policy_.cloud).Cancel(this);
 #endif
     client->message_stream_manager().ReleasePeerRoute(
         destination_, route_policy_.keep_backup_channels,
@@ -335,6 +336,35 @@ WriteAction& P2pStream::Write(DataBuffer&& data) {
   return buffer_write_.Write(std::move(message_data));
 }
 
+bool P2pStream::TryWriteImmediateDirectDatagram(DataBuffer&& data) {
+#if AE_SUPPORT_P2P
+  auto const size = data.size();
+  if (!CanWriteImmediateDirectDatagram() ||
+      size > send_policy_.max_packet_bytes || size >= 57000) {
+    return false;
+  }
+  auto client = client_.Lock();
+  auto* peer = client ? client->peer_transport() : nullptr;
+  auto path = client ? DirectPath(*client) : std::optional<PeerPath>{};
+  if (!peer || !path || path->protocol != Protocol::kUdp) {
+    return false;
+  }
+  auto stream = handle_ ? handle_.stream_id() : 0;
+  auto& manager = client->message_stream_manager();
+  auto frame = manager.Frame(stream, std::move(data),
+                             handle_ ? handle_.service() : PeerService{});
+  if (!peer->Send(destination_, frame, route_policy_.lan, route_policy_.direct_ip,
+                  nullptr, route_policy_.hole_punching, &*path, true)) {
+    return false;
+  }
+  manager.RecordSent(destination_, stream, path->route, size);
+  return true;
+#else
+  static_cast<void>(data);
+  return false;
+#endif
+}
+
 bool P2pStream::HasCredit(Client& client) const {
   auto bytes = send_policy_.max_packet_bytes + 128u;
 #if AE_SUPPORT_RAW_BALANCER
@@ -342,7 +372,8 @@ bool P2pStream::HasCredit(Client& client) const {
     return raw_flow_ && binding_.resource->CanQueueRaw(*raw_flow_, bytes);
   }
 #endif
-  return client.send_queue().CanEnqueue(send_policy_.priority, bytes);
+  return client.send_queue(!route_policy_.cloud)
+      .CanEnqueue(send_policy_.priority, bytes);
 }
 #if AE_SUPPORT_RAW_BALANCER
 WriteAction* P2pStream::TryWriteRaw(DataBuffer&& data) {
@@ -579,7 +610,7 @@ WriteAction* P2pStream::OnWrite(AeMessage&& message) {
   if (!client) {
     return nullptr;
   }
-  auto& queue = client->send_queue();
+  auto& queue = client->send_queue(!route_policy_.cloud);
   WriteAction* action{};
   if (queue.CanEnqueue(send_policy_.priority, message.data.size() + 128)) {
     auto bytes = message.data.size() + 128;

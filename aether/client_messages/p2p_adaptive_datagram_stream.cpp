@@ -165,4 +165,11 @@ bool P2pAdaptiveDatagramStream::IsSupportedSendPath(
          !path.linked_tcp_endpoint;
 }
 
+void P2pAdaptiveDatagramStream::SetPeerClockOffset(std::int64_t offset_us) {
+  impl_->adaptive.SetPeerClockOffset(offset_us);
+}
+void P2pAdaptiveDatagramStream::SetDatagramPeer(std::uint64_t local,
+                                                std::uint64_t remote) {
+  impl_->adaptive.SetDatagramPeer(local, remote);
+}
 }  // namespace ae

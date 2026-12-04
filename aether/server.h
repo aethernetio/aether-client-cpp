@@ -29,7 +29,7 @@
 
 namespace ae {
 class Server : public Obj {
-  AE_OBJECT(Server, Obj, 0)
+  AE_OBJECT(Server, Obj, 1)
 
   Server() = default;
 
@@ -42,6 +42,24 @@ class Server : public Obj {
 
   AE_OBJECT_REFLECT(AE_MMBRS(server_id, endpoints, adapter_registry_, channels,
                              signing_keys))
+  template <typename Dnv>
+  void Save(Version<0>, Dnv& dnv) const {
+    dnv(base_);
+    dnv(server_id, endpoints, adapter_registry_, channels);
+  }
+  template <typename Dnv>
+  void Load(Version<0>, Dnv& dnv) {
+    dnv(base_);
+    dnv(server_id, endpoints, adapter_registry_, channels);
+  }
+  template <typename Dnv>
+  void Save(CurrentVersion, Dnv& dnv) const {
+    dnv(signing_keys);
+  }
+  template <typename Dnv>
+  void Load(CurrentVersion, Dnv& dnv) {
+    dnv(signing_keys);
+  }
 
   ChannelsChanged const& channels_changed();
   void Register();

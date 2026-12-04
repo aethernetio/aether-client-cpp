@@ -191,6 +191,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   }
 
   void ResetPath() {
+    if (feedback_peer_epoch != config.peer_session_id) {
+      feedback_peer_epoch = config.peer_session_id;
+      // Reports name our session, so fence out packets sent to the old peer.
+      prior_peer_last_sequence = packet_sequence;
+    }
     path_started_at_ = clock();
     controller.ResetPath(path_started_at_);
     for (auto& flight : flights) {
@@ -591,16 +596,21 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     bool submitted = false;
     if (FreeSlot() != nullptr && lower->stream_info().is_writable &&
         now >= next_send) {
-      if (peer_session != 0 && now >= next_feedback &&
-          now <= last_receive + config.feedback_timeout) {
+      bool const data_ready =
+          it != pending.end() && flight_credit < config.max_in_flight_packets &&
+          flights.size() < std::max(config.max_in_flight_packets, config.max_history_packets) &&
+          packet_sequence != std::numeric_limits<std::uint64_t>::max() &&
+          (!controller.metrics().feedback_stale || now >= next_probe);
+      bool const feedback_due = peer_session != 0 && now >= next_feedback &&
+                                now <= last_receive + config.feedback_timeout;
+      // Alternate eligible data and feedback so tile receipts and input
+      // still progress when local handoff takes longer than a feedback interval.
+      if (feedback_due && (!data_ready || !last_write_was_feedback)) {
+        last_write_was_feedback = true;
         submitted = true;
         SendFeedback(now);
-      } else if (it != pending.end() &&
-                 flight_credit < config.max_in_flight_packets &&
-                 flights.size() < std::max(config.max_in_flight_packets,
-                                           config.max_history_packets) &&
-                 packet_sequence != std::numeric_limits<std::uint64_t>::max() &&
-                 (!controller.metrics().feedback_stale || now >= next_probe)) {
+      } else if (data_ready) {
+        last_write_was_feedback = false;
         auto& w = **it;
         w.submitted = true;
         auto const message_sequence = w.packet.sequence;
@@ -663,8 +673,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       return;
     }
     if (packet.sequence > largest_received) {
-      auto const advance = std::min<std::uint64_t>(
-          packet.sequence - largest_received, receipt_ring.size());
+      auto const advance = static_cast<std::size_t>(std::min<std::uint64_t>(
+          packet.sequence - largest_received, receipt_ring.size()));
       auto const index = static_cast<std::size_t>(
           (packet.sequence - advance + 1) % receipt_ring.size());
       auto const tail =
@@ -689,11 +699,12 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     auto const timely =
         age >= 0 && static_cast<std::uint64_t>(age) <= packet.lifetime_us;
     receipt_ring[slot] = timely ? 2 : 1;
+    ++peer_activity_sequence;
     echo_sent = packet.sent_at_us;
     received_at = adaptive_datagram_stream_internal::Micros(now);
     sampled_sequence = packet.sequence;
     last_receive = now;
-    if (timely) {
+    if (timely || config.deliver_late) {
       output.Emit(packet.payload);
     }
     Wake(now);
@@ -750,7 +761,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     if (feedback.session != config.session_id ||
         feedback.stream != config.stream_id || feedback.report == 0 ||
         feedback.largest_sequence > packet_sequence ||
-        feedback.largest_sequence == 0) {
+        feedback.largest_sequence <= prior_peer_last_sequence) {
       return;
     }
     auto const now = clock();
@@ -798,6 +809,9 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       last_live_sample = feedback.sampled_sequence;
     }
     if (new_report) {
+      if (feedback.reported_at_us >= feedback.received_at_us) {
+        ++peer_activity_sequence;
+      }
       controller.FeedbackReceived(now, rtt);
     }
     std::uint64_t new_wire_bytes = 0;
@@ -950,12 +964,16 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   std::size_t flight_credit{};
   std::array<ActiveWrite, 8> writes{};
   std::size_t const write_limit{udp_send_experiment::ActiveLimit()};
+  bool last_write_was_feedback{};
   std::uint64_t sequence{};
   std::uint64_t packet_sequence{};
   std::uint64_t peer_session{};
   std::uint64_t largest_received{};
   std::uint64_t report_sequence{};
   std::uint64_t last_report{};
+  std::uint64_t peer_activity_sequence{};
+  std::uint64_t feedback_peer_epoch{};
+  std::uint64_t prior_peer_last_sequence{};
   std::uint64_t last_live_sample{};
   std::optional<TimePoint> delivery_measurement_at_;
   TimePoint path_started_at_{};
@@ -999,6 +1017,9 @@ AdaptiveDatagramStream::StreamUpdateEvent const&
 AdaptiveDatagramStream::stream_update_event() {
   return impl_->updated;
 }
+std::uint64_t AdaptiveDatagramStream::peer_activity_sequence() const {
+  return impl_->peer_activity_sequence;
+}
 AdaptiveDatagramStream::OutDataEvent const&
 AdaptiveDatagramStream::out_data_event() {
   return impl_->output;
@@ -1029,4 +1050,23 @@ std::uint64_t AdaptiveDatagramStream::rate_bytes_per_second() const {
   return impl_->controller.rate_bytes_per_second();
 }
 bool AdaptiveDatagramStream::valid() const { return impl_->valid; }
+void AdaptiveDatagramStream::SetPeerClockOffset(std::int64_t offset_us) {
+  impl_->config.peer_clock_offset_us = offset_us;
+}
+void AdaptiveDatagramStream::SetDatagramPeer(std::uint64_t local,
+                                             std::uint64_t remote) {
+  impl_->config.session_id = local;
+  if (impl_->config.peer_session_id == remote) return;
+  impl_->config.peer_session_id = remote;
+  impl_->peer_session = 0;
+  impl_->largest_received = 0;
+  impl_->receipt_ring.clear();
+  impl_->next_page_end = 0;
+  impl_->round_oldest = 0;
+  impl_->next_round = {};
+  impl_->next_feedback = {};
+  impl_->last_receive = {};
+  impl_->last_report = 0;
+  impl_->ResetPath();
+}
 }  // namespace ae

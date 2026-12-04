@@ -10,6 +10,8 @@
 #    endif
 #    include <winsock2.h>
 #    include <ws2tcpip.h>
+#    include <mswsock.h>
+#    include <mstcpip.h>
 
 #    include <iphlpapi.h>
 #  else
@@ -32,6 +34,7 @@
 #  endif
 #  include "aether/peer/peer_native_socket.h"
 #  include "aether/peer/peer_udp.h"
+#  include "aether/peer/socket_ack_probe.h"
 #  include "aether/transport/system_sockets/udp/udp_receive_buffer.h"
 namespace ae {
 namespace peer_native_socket_internal {
@@ -122,6 +125,9 @@ sockaddr_in ToNative(AddressPort const& endpoint) {
 
 struct PeerUdp::Impl {
   bool no_fragment{};
+#  ifdef _WIN32
+  LPFN_WSARECVMSG timed_read{};
+#  endif
 #  if AE_SUPPORT_LAN
   bool multicast{};
 #  endif
@@ -245,6 +251,12 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
     return setsockopt(impl_->socket, level, option,
                       reinterpret_cast<char const*>(&value), sizeof value) == 0;
   };
+#if defined(AE_PEER_UDP_DSCP)
+  if (!discovery) {
+    static_assert(AE_PEER_UDP_DSCP >= 0 && AE_PEER_UDP_DSCP < 64);
+    static_cast<void>(set(IPPROTO_IP, IP_TOS, AE_PEER_UDP_DSCP << 2));
+  }
+#endif
   impl_->no_fragment = no_fragment;
   if (no_fragment) {
 #  ifdef _WIN32
@@ -310,6 +322,21 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
                  effective);
 #  endif
   }
+#  ifdef _WIN32
+  if (socket_ack_probe::Selected(port)) {
+    DWORD size = 0;
+    GUID id = WSAID_WSARECVMSG;
+    TIMESTAMPING_CONFIG config{TIMESTAMPING_FLAG_RX, 0};
+    auto const status = WSAIoctl(impl_->socket, SIO_TIMESTAMPING, &config, sizeof config,
+                                nullptr, 0, &size, nullptr, nullptr);
+    bool const enabled = status == 0 &&
+        WSAIoctl(impl_->socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof id,
+                 &impl_->timed_read, sizeof impl_->timed_read, &size, nullptr, nullptr) == 0;
+    if (!enabled) impl_->timed_read = nullptr;
+    std::fprintf(stderr, "SockAckTimestamp port=%u enabled=%d error=%d\n",
+                 port, enabled, enabled ? 0 : WSAGetLastError());
+  }
+#  endif
   if (!peer_native_socket_internal::NonBlocking(impl_->socket)) {
     throw std::runtime_error("Cannot make peer socket nonblocking");
   }
@@ -404,6 +431,8 @@ PeerSendResult PeerUdp::TrySend(AddressPort const& remote,
     return PeerSendResult::kTooLarge;
   }
   auto address = peer_native_socket_internal::ToNative(remote);
+  bool const trace = socket_ack_probe::Selected(remote.port);
+  auto const started = trace ? socket_ack_probe::Tick() : 0;
   auto sent =
       sendto(impl_->socket, reinterpret_cast<char const*>(data.data()),
              static_cast<peer_native_socket_internal::SocketSize>(data.size()),
@@ -414,6 +443,11 @@ PeerSendResult PeerUdp::TrySend(AddressPort const& remote,
 #  else
     return ClassifySendFailure(errno);
 #  endif
+  }
+  if (trace && static_cast<std::size_t>(sent) == data.size()) {
+    auto const finished = socket_ack_probe::Tick();
+    socket_ack_probe::Trace('S', socket_ack_probe::Key(data.data(), data.size()),
+                            finished, started, data.size(), remote.port);
   }
   return static_cast<std::size_t>(sent) == data.size() ? PeerSendResult::kSent
                                                        : PeerSendResult::kError;
@@ -432,12 +466,50 @@ std::optional<PeerDatagram> PeerUdp::Receive() {
 #  else
   socklen_t length = sizeof source;
 #  endif
-  auto received = recvfrom(
-      impl_->socket, bytes.data(),
-      static_cast<peer_native_socket_internal::SocketSize>(bytes.size()), 0,
-      reinterpret_cast<sockaddr*>(&source), &length);
+  std::int64_t received{};
+  std::uint64_t kernel_at{};
+  std::uint64_t returned_at{};
+#  ifdef _WIN32
+  if (impl_->timed_read) {
+    alignas(WSACMSGHDR) char control[128]{};
+    WSABUF payload{static_cast<ULONG>(bytes.size()), bytes.data()};
+    WSAMSG message{reinterpret_cast<sockaddr*>(&source), sizeof source, &payload, 1,
+                   {sizeof control, control}, 0};
+    DWORD length_read{};
+    received = impl_->timed_read(impl_->socket, &message, &length_read, nullptr, nullptr) == 0
+        ? static_cast<std::int64_t>(length_read) : -1;
+    if (received > 0) {
+      returned_at = socket_ack_probe::Tick();
+      for (auto* header = WSA_CMSG_FIRSTHDR(&message); header; header = WSA_CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SO_TIMESTAMP ||
+            header->cmsg_len < WSA_CMSG_LEN(sizeof(std::uint64_t))) continue;
+        std::uint64_t ticks{};
+        std::memcpy(&ticks, WSA_CMSG_DATA(header), sizeof ticks);
+        LARGE_INTEGER frequency{};
+        if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+          auto const scale = static_cast<std::uint64_t>(frequency.QuadPart);
+          kernel_at = (ticks / scale) * 1000000 + (ticks % scale) * 1000000 / scale;
+        }
+        break;
+      }
+    }
+  } else
+#  endif
+  {
+    received = recvfrom(
+        impl_->socket, bytes.data(),
+        static_cast<peer_native_socket_internal::SocketSize>(bytes.size()), 0,
+        reinterpret_cast<sockaddr*>(&source), &length);
+    if (received > 0) returned_at = socket_ack_probe::Tick();
+  }
   if (received <= 0) {
     return {};
+  }
+  socket_ack_probe::rx_key = 0;
+  auto const remote_port = ntohs(source.sin_port);
+  if (socket_ack_probe::Selected(remote_port)) {
+    socket_ack_probe::rx_key = socket_ack_probe::Key(bytes.data(), static_cast<std::size_t>(received));
+    socket_ack_probe::Trace('R', socket_ack_probe::rx_key, returned_at, kernel_at, static_cast<std::size_t>(received), remote_port);
   }
   PeerDatagram packet;
   packet.source = {peer_native_socket_internal::FromNative(source.sin_addr),

@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <tuple>
+#include <vector>
 
 #include "aether-objects/ptr/ptr.h"
 #include "aether-objects/ptr/ptr_view.h"
@@ -60,6 +61,8 @@ class P2pMessageStreamManager {
   void RequestDirectReceipt(PeerRouteHandover& handover, PeerPath const& path,
                             std::uint64_t number);
 #endif
+  // Reject cloud delivery for this service before dispatch and deduplication.
+  void RequireDirectReceive(PeerService const& service);
   void AttachPeer();
   void RetainPeerRoute(Uid const& destination, bool keep_backup,
                        bool hole_punching = true,
@@ -134,6 +137,7 @@ class P2pMessageStreamManager {
   std::map<std::pair<Uid, Uid>, IngressHistory> ingress_;
   std::uint64_t ingress_clock_{};
 #endif
+  std::vector<PeerService> direct_services_;
   PeerDeliveryWindow receive_window_;
   Uid delivery_epoch_{};
   std::uint64_t delivery_number_{};

@@ -21,10 +21,13 @@ class HierarchicalStream final : public ByteIStream {
     return children_;
   }
   WriteAction& Write(DataBuffer&& data) override;
+  [[nodiscard]] bool TryWriteImmediateDirectDatagram(DataBuffer&& data);
   StreamInfo stream_info() const override;
   StreamUpdateEvent const& stream_update_event() override;
   OutDataEvent const& out_data_event() override;
   void Restream() override;
+  void SetPeerClockOffset(std::int64_t offset_us);
+  void SetDatagramPeer(std::uint64_t local, std::uint64_t remote);
   std::array<TransportStatistics, kPeerRouteCount> statistics() const;
 
  private:

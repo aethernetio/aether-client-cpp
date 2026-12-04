@@ -91,6 +91,12 @@ P2pMessageStreamManager::GetOrCreatePort(Uid const& destination,
   return {port, true};
 }
 
+void P2pMessageStreamManager::RequireDirectReceive(PeerService const& service) {
+  if (std::find(direct_services_.begin(), direct_services_.end(), service) == direct_services_.end()) {
+    direct_services_.push_back(service);
+  }
+}
+
 void P2pMessageStreamManager::NewMessageReceived(AeMessage const& message,
                                                  PeerRoute route) {
   Deliver(message.uid, message.data, route, nullptr);
@@ -113,6 +119,10 @@ void P2pMessageStreamManager::Deliver(Uid const& sender,
     }
   }
 #endif
+  if (route == PeerRoute::kCloud &&
+      std::find(direct_services_.begin(), direct_services_.end(), delivery.service) != direct_services_.end()) {
+    return;
+  }
   if (!receive_window_.Accept(sender, delivery)) {
     return;
   }

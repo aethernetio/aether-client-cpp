@@ -43,7 +43,8 @@ void StreamDataPacketCollector::AddData(std::uint8_t const* data,
       auto [packet_size, ofst] = GetPacketSize(data + offset, size - offset);
       // no packet yet
       if (packet_size == 0) {
-        return;
+        offset += ofst;
+        break;
       }
       offset += ofst;
       packets_.emplace(packet_size);
@@ -72,25 +73,29 @@ bool StreamDataPacketCollector::IsPacketComplete(Packet const& packet) {
 
 std::pair<std::size_t, std::size_t> StreamDataPacketCollector::GetPacketSize(
     std::uint8_t const* data, std::size_t size) {
-  auto temp_buffer_size = temp_data_buffer_.size();
+  std::size_t consumed = 0;
 
-  // use no more than the max serialized packet-size header
-  auto use_max_size =
-      PacketSize::kMaxWireBytes < size ? PacketSize::kMaxWireBytes : size;
+  while (consumed < size) {
+    temp_data_buffer_.push_back(data[consumed++]);
 
-  temp_data_buffer_.insert(temp_data_buffer_.end(), data, data + use_max_size);
+    VectorBuffer<PacketSize> vec_buffer(temp_data_buffer_);
+    std::size_t packet_size{};
+    if (vec_buffer.Read(seri::SizeReadTag{packet_size})) {
+      temp_data_buffer_.clear();
+      // Empty frames have no payload, but may precede another frame in this
+      // recv. Keep scanning instead of returning zero and discarding the
+      // remaining bytes.
+      if (packet_size == 0) continue;
+      return {packet_size, consumed};
+    }
 
-  VectorBuffer<PacketSize> vec_buffer(temp_data_buffer_);
-  std::size_t packet_size{};
-
-  if (!vec_buffer.Read(seri::SizeReadTag{packet_size})) {
-    return {0, size};
+    if (temp_data_buffer_.size() >= PacketSize::kMaxWireBytes) {
+      temp_data_buffer_.clear();
+      return {0, consumed};
+    }
   }
 
-  temp_data_buffer_.clear();
-
-  assert((temp_buffer_size + size) >= vec_buffer.read_offset);
-  return {packet_size, vec_buffer.read_offset - temp_buffer_size};
+  return {0, consumed};
 }
 
 std::size_t StreamDataPacketCollector::WriteToPacket(Packet& packet,

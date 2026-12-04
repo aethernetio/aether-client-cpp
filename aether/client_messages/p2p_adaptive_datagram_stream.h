@@ -55,6 +55,8 @@ class P2pAdaptiveDatagramStream final : public ByteIStream {
   adaptive_datagram::RateControllerMetrics const& metrics() const;
   std::uint64_t rate_bytes_per_second() const;
   bool valid() const;
+  void SetPeerClockOffset(std::int64_t offset_us);
+  void SetDatagramPeer(std::uint64_t local, std::uint64_t remote);
   P2pStream::SendPathTransportView InspectSendPathTransport() const;
   static bool IsSupportedSendPath(P2pStream::SendPathTransportView const& path);
 

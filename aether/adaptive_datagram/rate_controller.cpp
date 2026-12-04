@@ -485,8 +485,10 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
                                            config_.feedback_timeout)) {
       auto const drain_rate =
           metrics_.delivery_rate - metrics_.delivery_rate / 20;
-      metrics_.rate = std::max(config_.min_rate_bytes_per_second,
-                               std::min(metrics_.rate, drain_rate));
+      // ACK batching can make one short estimate arbitrarily low. Consecutive
+      // congested intervals can still reduce a truly narrow path rapidly.
+      metrics_.rate = std::max({config_.min_rate_bytes_per_second, previous_rate / 2,
+                                std::min(metrics_.rate, drain_rate)});
     }
     if (metrics_.rate < previous_rate) {
       if (early_backoff) {
@@ -595,6 +597,19 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
       IncreaseRate(5);
       RateChanged(now);
     }
+    return;
+  }
+  // Recover the starting probe after a transient stall while the application
+  // is backlogged. Probe once per RTT, only with a valid loss-free window.
+  // Above the startup rate the normal additive probing cadence resumes.
+  if (metrics_.rate < config_.initial_rate_bytes_per_second &&
+      window_lost_packets_ == 0 &&
+      rate_controller_internal::Elapsed(now, last_rate_change_at_,
+                                        std::max(config_.control_interval, metrics_.rtt))) {
+    IncreaseRate(2);
+    metrics_.rate = std::min(metrics_.rate, config_.initial_rate_bytes_per_second);
+    last_rate_change_at_ = now;
+    healthy_intervals_ = 0;
     return;
   }
   if (++healthy_intervals_ >= 2) {
