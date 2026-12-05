@@ -550,8 +550,20 @@ void test_LossOnlyUsesAnExactBasisPointTarget() {
   RateController above_limit{config, At(0)};
   RecordBatch(above_limit, 100, 9998, 1);
   TEST_ASSERT_TRUE(above_limit.metrics().constraints_unmet);
-  TEST_ASSERT_TRUE(above_limit.rate_bytes_per_second() <
-                   config.initial_rate_bytes_per_second);
+  TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                           above_limit.rate_bytes_per_second());
+  RecordBatch(above_limit, 1100, 9998, 1);
+  TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                           above_limit.rate_bytes_per_second());
+  above_limit.FeedbackReceived(At(2100), 20ms);
+  above_limit.Update(At(2100), Duration::zero());
+  auto const reduced = above_limit.rate_bytes_per_second();
+  TEST_ASSERT_TRUE(reduced < config.initial_rate_bytes_per_second);
+  TEST_ASSERT_TRUE(reduced * 1000 >= config.initial_rate_bytes_per_second * 955);
+  above_limit.RecordOutcome(At(3100), 0, false, 20ms, At(1500));
+  above_limit.FeedbackReceived(At(3100), 20ms);
+  above_limit.Update(At(3100), Duration::zero());
+  TEST_ASSERT_EQUAL_UINT64(reduced, above_limit.rate_bytes_per_second());
 }
 
 void test_AckGapStopsProbingBeforeItIsFinalLoss() {

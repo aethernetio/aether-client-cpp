@@ -20,6 +20,7 @@
 #include "aether/config.h"
 
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
+#  include <array>
 #  include <cstddef>
 #  include <cstdint>
 #  include <deque>
@@ -114,7 +115,8 @@ class RateController {
   // A sender is active while there is queued data or outstanding feedback.
   void Update(TimePoint now, Duration local_queue_age,
               bool lower_blocked = false, bool sender_active = true,
-              std::optional<TimePoint> newest_in_flight = std::nullopt);
+              std::optional<TimePoint> newest_in_flight = std::nullopt,
+              bool has_demand = true);
   void ResetPath(TimePoint now);
 
   // window_* and history_limited are snapshots refreshed by Update(). Lifetime
@@ -160,6 +162,32 @@ class RateController {
   void RateChanged(TimePoint now);
   void DecreaseRate(std::uint64_t divisor);
   void IncreaseRate(std::uint64_t divisor = 20);
+  void RecordTrendEvidence(TimePoint sent_at, bool delivered,
+                           std::size_t payload_bytes, int gap_change);
+  void UpdateLossTrend(TimePoint now, bool lower_blocked, bool sender_active,
+                       std::optional<TimePoint> newest_in_flight, bool has_demand);
+  void ChangeTrendRate(TimePoint now, int basis_points);
+
+  struct TrendBin {
+    std::int64_t second{};
+    std::size_t packets{}, lost{}, gaps{};
+    std::uint64_t delivered_bytes{};
+  };
+  static constexpr std::size_t kTrendHistorySeconds = 32;
+  using TrendHistory = std::array<TrendBin, kTrendHistorySeconds>;
+  struct LossTrend {
+    TrendHistory history{};
+    TrendHistory current{};
+    std::array<Duration, 16> rtts{};
+    std::size_t rtt_count{}, rtt_next{};
+    std::optional<std::int64_t> assessed_second;
+    std::optional<TimePoint> goodput_hold_until;
+    Duration reference_rtt{}, last_rtt{};
+    unsigned elevated_intervals{};
+    std::uint64_t previous_rate{};
+    double previous_flow{}, previous_loss{};
+    bool startup = true, confirming_reduction = false, checked_goodput = false;
+  };
 
   Config config_;
   bool valid_{false};
@@ -208,6 +236,7 @@ class RateController {
   std::deque<DelaySample> delay_samples_;
   bool percentile_path_has_headroom_{false};
   std::optional<TimePoint> delivery_rate_at_;
+  LossTrend loss_trend_{};
 };
 
 }  // namespace ae::adaptive_datagram
