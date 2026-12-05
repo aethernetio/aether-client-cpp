@@ -369,7 +369,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     // response to producer queue expiry would make that same queue grow faster.
     if (status == Status::kDelivered || status == Status::kLost ||
         status == Status::kLate) {
-      controller.RecordOutcome(now, bytes, status == Status::kDelivered,
+      controller.RecordOutcome(now, bytes, status == Status::kDelivered ||
+                                   (!config.control_latency && status == Status::kLate),
                                path_latency, sent_at);
     } else if (status == Status::kUnconfirmed) {
       controller.RecordUnconfirmed(now, sent_at);
@@ -586,7 +587,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       measurement_saw_idle_ = true;
     }
     controller.Update(now, queue_age, false, sender_active,
-                      flights.empty() ? std::nullopt : std::optional{flights.back().sent_at});
+                      flights.empty() ? std::nullopt : std::optional{flights.back().sent_at},
+                      it != pending.end());
 
     bool submitted = false;
     if (FreeSlot() != nullptr && lower->stream_info().is_writable &&

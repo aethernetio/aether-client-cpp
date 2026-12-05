@@ -69,6 +69,10 @@ void RateController::RecordOutcome(TimePoint completed_at,
     return;
   }
   latest_time_ = std::max(latest_time_, completed_at);
+  if (!config_.control_latency) {
+    RecordTrendEvidence(sent_at.value_or(completed_at), delivered_on_time,
+                        payload_bytes, 0);
+  }
   metrics_.total_outcomes =
       rate_controller_internal::SaturatingAdd(metrics_.total_outcomes, 1);
   if (delivered_on_time) {
@@ -156,6 +160,9 @@ void RateController::RecordUnconfirmed(TimePoint completed_at,
 void RateController::RecordAckGap(TimePoint sent_at) {
   assert(valid_ && sent_at >= path_started_at_);
   ack_gap_origins_.insert(sent_at);
+  if (!config_.control_latency) {
+    RecordTrendEvidence(sent_at, false, 0, 1);
+  }
   metrics_.pending_ack_gaps = ack_gap_origins_.size();
 }
 
@@ -164,6 +171,9 @@ void RateController::ResolveAckGap(TimePoint sent_at) {
   assert(gap != ack_gap_origins_.end());
   if (gap != ack_gap_origins_.end()) {
     ack_gap_origins_.erase(gap);
+    if (!config_.control_latency) {
+      RecordTrendEvidence(sent_at, false, 0, -1);
+    }
   }
   metrics_.pending_ack_gaps = ack_gap_origins_.size();
 }
@@ -216,6 +226,10 @@ RateController::RateLossSamples RateController::LossAtCurrentRate(TimePoint now)
 
 void RateController::RateChanged(TimePoint now) {
   last_rate_change_at_ = now;
+  if (!config_.control_latency) {
+    loss_trend_.current = {};
+    loss_trend_.checked_goodput = false;
+  }
   recent_rate_outcomes_.clear();
   current_rate_unconfirmed_.clear();
   metrics_.current_rate_samples = 0;
@@ -336,6 +350,12 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
   latest_time_ = std::max(latest_time_, now);
   last_feedback_at_ = now;
   metrics_.rtt = rtt;
+  if (!config_.control_latency && rtt != Duration::zero()) {
+    auto& trend = loss_trend_;
+    trend.rtts[trend.rtt_next] = rtt;
+    trend.rtt_next = (trend.rtt_next + 1) % trend.rtts.size();
+    trend.rtt_count = std::min(trend.rtt_count + 1, trend.rtts.size());
+  }
   if (config_.auto_loss_window && rtt != Duration::zero()) {
     auto const previous = std::uint64_t{smoothed_feedback_rtt_.count()};
     smoothed_feedback_rtt_ = previous == 0 ? rtt : Duration{static_cast<Duration::rep>(
@@ -353,7 +373,8 @@ void RateController::AcknowledgeSentAt(TimePoint sent_at) {
 
 void RateController::Update(TimePoint now, Duration local_queue_age,
                             bool lower_blocked, bool sender_active,
-                            std::optional<TimePoint> newest_in_flight) {
+                            std::optional<TimePoint> newest_in_flight,
+                            bool has_demand) {
   if (!valid_) {
     return;
   }
@@ -392,6 +413,10 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   }
   auto const new_outcomes = outcome_generation_ != evaluated_generation_;
   evaluated_generation_ = outcome_generation_;
+  if (!config_.control_latency) {
+    UpdateLossTrend(now, lower_blocked, sender_active, newest_in_flight, has_demand);
+    return;
+  }
 
   auto const queue_overdue = config_.control_latency && lower_blocked &&
                              local_queue_age > config_.DatagramLifetime();
@@ -607,6 +632,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
 }
 
 void RateController::ResetPath(TimePoint now) {
+  loss_trend_ = {};
   outcomes_.clear();
   history_changed_ = false;
   truncated_through_.reset();
@@ -644,6 +670,230 @@ void RateController::ResetPath(TimePoint now) {
   percentile_path_has_headroom_ = false;
   delivery_rate_at_.reset();
   delivery_rate_from_backlog_ = false;
+}
+
+void RateController::RecordTrendEvidence(TimePoint sent_at, bool delivered,
+                                         std::size_t payload_bytes, int gap_change) {
+  if (sent_at < path_started_at_) {
+    return;
+  }
+  auto const second = std::chrono::floor<std::chrono::seconds>(sent_at)
+                          .time_since_epoch().count();
+  auto const latest_second = std::chrono::floor<std::chrono::seconds>(latest_time_)
+                                 .time_since_epoch().count();
+  // A late outcome stays observable, but must never evict a live trend bucket.
+  if (latest_second - second >= static_cast<std::int64_t>(kTrendHistorySeconds)) {
+    return;
+  }
+  auto const index = static_cast<std::uint64_t>(second) % kTrendHistorySeconds;
+  auto update = [&](TrendHistory& bins) {
+    auto& bin = bins[index];
+    if (bin.second != second) {
+      if (gap_change < 0) {
+        return;
+      }
+      bin = TrendBin{second};
+    }
+    if (gap_change > 0) {
+      ++bin.gaps;
+    } else if (gap_change < 0) {
+      if (bin.gaps != 0) {
+        --bin.gaps;
+      }
+    } else {
+      ++bin.packets;
+      bin.lost += !delivered;
+      if (delivered) {
+        bin.delivered_bytes = rate_controller_internal::SaturatingAdd(
+            bin.delivered_bytes, payload_bytes);
+      }
+    }
+  };
+  update(loss_trend_.history);
+  // Update() changes the rate before the pacer issues sends with this timestamp.
+  if (sent_at >= last_rate_change_at_) {
+    update(loss_trend_.current);
+  }
+}
+
+void RateController::ChangeTrendRate(TimePoint now, int basis_points) {
+  auto const rate = metrics_.rate;
+  auto const gain = static_cast<std::uint64_t>(basis_points < 0 ? -basis_points : basis_points);
+  auto const step = std::max<std::uint64_t>(
+      1, rate / 10000 * gain + rate % 10000 * gain / 10000);
+  metrics_.rate = basis_points < 0
+      ? std::max(config_.min_rate_bytes_per_second, rate > step ? rate - step : 0)
+      : std::min(config_.max_rate_bytes_per_second,
+                 rate_controller_internal::SaturatingAdd(rate, step));
+  if (metrics_.rate != rate) {
+    if (basis_points < 0) {
+      last_decrease_at_ = now;
+      loss_trend_.confirming_reduction = true;
+    }
+    RateChanged(now);
+  }
+}
+
+void RateController::UpdateLossTrend(TimePoint now, bool lower_blocked,
+                                     bool sender_active,
+                                     std::optional<TimePoint> newest_in_flight,
+                                     bool has_demand) {
+  auto const progress_origin = std::max({latest_acknowledged_send_, last_rate_change_at_,
+                                         feedback_expected_since_.value_or(now)});
+  auto const no_progress = sender_active && newest_in_flight &&
+      rate_controller_internal::Elapsed(*newest_in_flight, progress_origin,
+                                          std::max(config_.feedback_timeout, Duration{1s}));
+  if (metrics_.feedback_stale || feedback_timeout_pending_ || no_progress) {
+    if ((feedback_timeout_pending_ || no_progress) &&
+        (!last_decrease_at_ || rate_controller_internal::Elapsed(now, *last_decrease_at_, 3s))) {
+      loss_trend_.startup = false;
+      ChangeTrendRate(now, -400);
+      stale_reduced_ = true;
+      feedback_timeout_pending_ = false;
+      metrics_.ack_progress_backoffs += no_progress;
+    }
+    return;
+  }
+  auto const guard_us = std::clamp<std::uint64_t>(2ULL * metrics_.rtt.count(), 50000, 1000000);
+  auto const end = std::chrono::floor<std::chrono::seconds>(now - std::chrono::microseconds{guard_us})
+                       .time_since_epoch().count() - 1;
+  auto& trend = loss_trend_;
+  if (!sender_active || (trend.assessed_second && end <= *trend.assessed_second)) {
+    return;
+  }
+  trend.assessed_second = end;
+  auto bin_at = [](TrendHistory const& bins, std::int64_t second) -> TrendBin const* {
+    auto const& bin = bins[static_cast<std::uint64_t>(second) % kTrendHistorySeconds];
+    return bin.second == second ? &bin : nullptr;
+  };
+  auto const* latest = bin_at(trend.current, end);
+  if (!latest || latest->packets + latest->gaps == 0) {
+    metrics_.waiting_for_loss_sample = true;
+    return;
+  }
+  auto const limit = config_.LossLimitBasisPoints() / 10000.0;
+  std::size_t count = 0, lost = 0, bins = 0, high = 0;
+  std::uint64_t delivered_bytes = 0;
+  double weighted_age = 0, sampled_seconds = 0;
+  auto const epoch_second = std::chrono::floor<std::chrono::seconds>(last_rate_change_at_);
+  auto const first_bucket_fraction = 1 -
+      std::chrono::duration<double>(last_rate_change_at_ - epoch_second).count();
+  for (int age = 0; age < 4; ++age) {
+    auto const* bin = bin_at(trend.current, end - age);
+    if (!bin || bin->packets + bin->gaps == 0) {
+      continue;
+    }
+    auto const sent = bin->packets + bin->gaps;
+    auto const missing = bin->lost + bin->gaps;
+    count += sent;
+    lost += missing;
+    ++bins;
+    high += missing * 10000ULL > config_.LossLimitBasisPoints() *
+                                static_cast<std::uint64_t>(sent);
+    delivered_bytes = rate_controller_internal::SaturatingAdd(delivered_bytes, bin->delivered_bytes);
+    weighted_age += double(age) * double(sent);
+    sampled_seconds += bin->second == epoch_second.time_since_epoch().count()
+        ? first_bucket_fraction : 1.0;
+  }
+  metrics_.current_rate_samples = count;
+  metrics_.waiting_for_loss_sample = count < config_.min_samples;
+  if (metrics_.waiting_for_loss_sample) {
+    // At the minimum rate a short window may never fill. A clean, covered
+    // cohort can support a bounded recovery step without claiming confidence.
+    if (lost == 0 && has_demand && !lower_blocked && !metrics_.feedback_incomplete) {
+      ChangeTrendRate(now, 200);
+    }
+    return;
+  }
+  auto const latest_count = latest->packets + latest->gaps;
+  auto const latest_lost = latest->lost + latest->gaps;
+  auto const latest_loss = double(latest_lost) / double(latest_count);
+  auto const loss = double(lost) / double(count);
+  auto const slope = count == latest_count ? 0 :
+      (latest_loss - double(lost - latest_lost) / double(count - latest_count)) *
+      double(count - latest_count) / weighted_age;
+  auto const flow = double(delivered_bytes) / sampled_seconds;
+  if (latest_loss > limit) {
+    trend.startup = false;
+    if (high >= 2 && loss > limit) {
+      auto const scale = std::max(limit, 0.001);
+      auto const slope_factor = 1 + std::clamp(slope / scale, -0.25, 0.50);
+      auto const cut = std::clamp((0.012 + 0.015 * (loss - limit) / scale) * slope_factor,
+                                  0.005, 0.045);
+      if (latest->gaps) {
+        ++metrics_.ack_gap_backoffs;
+      }
+      trend.previous_rate = metrics_.rate;
+      trend.previous_loss = loss;
+      trend.previous_flow = flow;
+      ChangeTrendRate(now, -static_cast<int>(cut * 10000));
+    }
+    return;
+  }
+
+  if (trend.rtt_count) {
+    auto rtts = trend.rtts;
+    auto mid = rtts.begin() + static_cast<std::ptrdiff_t>(trend.rtt_count / 2);
+    std::nth_element(rtts.begin(), mid,
+                     rtts.begin() + static_cast<std::ptrdiff_t>(trend.rtt_count));
+    auto const median = *mid;
+    auto const reference = trend.reference_rtt.count();
+    auto const elevated = std::uint64_t{median.count()} > reference + std::max<std::uint64_t>(30000, reference);
+    auto const rising = std::uint64_t{median.count()} >
+        std::uint64_t{trend.last_rtt.count()} + std::max<std::uint64_t>(12000, reference / 3);
+    trend.elevated_intervals = elevated ? trend.elevated_intervals + 1 : 0;
+    trend.last_rtt = median;
+    if (reference && elevated && (rising || trend.elevated_intervals >= 2)) {
+      if (trend.elevated_intervals >= 4 && bins >= 3 && loss <= limit * 0.75) {
+        trend.reference_rtt = median;
+        trend.elevated_intervals = 0;
+      }
+      return;
+    }
+    if (!reference || !elevated) {
+      trend.reference_rtt = reference ? Duration{static_cast<Duration::rep>(
+          (3ULL * reference + median.count()) / 4)} : median;
+    }
+  }
+  auto const loss_at_edge = loss > 0 && (loss >= limit * 0.90 || (slope > 0 && latest_loss >= limit * 0.75));
+  if (loss_at_edge) {
+    trend.startup = false;
+  }
+  if (!has_demand || lower_blocked || metrics_.feedback_incomplete || loss_at_edge ||
+      (bins < 2 && (trend.confirming_reduction || (loss > 0 && loss >= limit * 0.50)))) {
+    return;
+  }
+  std::size_t total = 0, total_lost = 0;
+  for (int age = 0; age < 30; ++age) {
+    if (auto const* bin = bin_at(trend.history, end - age)) {
+      total += bin->packets + bin->gaps;
+      total_lost += bin->lost + bin->gaps;
+    }
+  }
+  auto const recovering = total && double(total_lost) / double(total) > limit;
+  if (recovering && (bins < 3 || loss > limit * 0.25 || slope > 0)) {
+    return;
+  }
+  if (trend.goodput_hold_until && now < *trend.goodput_hold_until) {
+    return;
+  }
+  auto const grew = metrics_.rate > trend.previous_rate && trend.previous_flow > 0;
+  if (!trend.checked_goodput && bins >= 2 && grew && flow < trend.previous_flow * 1.005) {
+    trend.checked_goodput = true;
+    trend.goodput_hold_until = now + 6s;
+    trend.startup = false;
+    return;
+  }
+  auto const loss_gain = grew ? std::max(0.0, loss - trend.previous_loss) : 0.0;
+  auto const headroom = limit > 0 ? std::clamp(1 - loss / (0.90 * limit), 0.0, 1.0) : 1.0;
+  auto const rise_factor = limit > 0 ? std::clamp(1 - 2 * loss_gain / limit, 0.2, 1.0) : 1.0;
+  auto const speedup = trend.startup && loss <= limit * 0.25 && !recovering && slope <= 0
+      ? 850 * rise_factor : recovering ? 50 : 40 + 160 * headroom * rise_factor;
+  trend.previous_rate = metrics_.rate;
+  trend.previous_flow = flow;
+  trend.previous_loss = loss;
+  trend.confirming_reduction = false;
+  ChangeTrendRate(now, static_cast<int>(speedup));
 }
 
 void RateController::TrimDelaySamples(TimePoint now) {

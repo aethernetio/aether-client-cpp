@@ -519,7 +519,7 @@ void test_SustainedOverloadConvergesToTheLossTarget() {
     }
     return admitted;
   };
-  run(20000, 1);
+  run(110000, 1);
   auto const measured = run(8000, 2);
   pair.Run(3000);
   auto const delivered = static_cast<std::size_t>(std::count_if(
