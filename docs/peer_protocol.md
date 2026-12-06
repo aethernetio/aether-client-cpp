@@ -149,6 +149,14 @@ handshake confirmations provide the initial proof. UDP-only sends select a UDP
 carrier. Among candidates with the same protocol, priority is LAN, explicit
 direct IP, then rendezvous.
 
+Reciprocal UDP dials can authenticate two sessions on the same socket pair.
+Among sessions of the same route priority on that pair, the sender keeps its
+active session while it is usable. If several are available at initial selection,
+the lowest session ID breaks the tie. Each set of allowed routes selects its
+own session. Both sessions can receive data and return receipts on ingress.
+An unavailable session can be replaced immediately and the replacement earns
+its own delivery receipts.
+
 A stream permitting relay and direct transport starts relay lookup and direct
 discovery concurrently. When the relay is writable and the frame fits, it
 submits the relay copy first, then the direct copy with the same delivery ID.
@@ -169,6 +177,9 @@ The client's own cloud listener and control connection have independent lifetime
 
 Within a route class, measured RTT selects the path initially. After eight probe
 outcomes the score is `RTT / max(0.05, 1 - recent loss)`, using the last 16 outcomes.
+While an active UDP path is usable, a different socket pair of the same priority
+must score over 10% better and retain that advantage through a fresh successful
+probe on the challenger. Writes continue on the active path during comparison.
 Probes use the existing `ae::Ping` lifecycle and user-configured RX timings.
 Confirmed schedules and the user's offline timeout determine presence; there is
 no independent one-second/four-second timer. See [client_presence.md](client_presence.md).

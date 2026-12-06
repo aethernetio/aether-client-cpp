@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -1201,6 +1202,18 @@ void test_RelayFirstHandoverContinuesWhileRelayWriteIsPending() {
   auto warming = stream.InspectSendPathTransport();
   TEST_ASSERT_TRUE(warming.direct_udp_endpoint && warming.relay_for_payload);
   TEST_ASSERT_FALSE(warming.direct_confirmed);
+  send(7);
+  send(8);
+  TEST_ASSERT_TRUE(wait([&] {
+    return successes == 8 && stream.InspectSendPathTransport().direct_confirmed;
+  }));
+  auto const after_recovery = relayed.size();
+  send(9);
+  TEST_ASSERT_TRUE(wait([&] {
+    return successes == 9 &&
+           std::count(delivered.begin(), delivered.end(), 9u) == 1;
+  }));
+  TEST_ASSERT_EQUAL_UINT(after_recovery, relayed.size());
 }
 
 #  ifdef _WIN32
@@ -2071,7 +2084,7 @@ class DelayedProxy {
   void Update() {
     while (auto packet = socket_.Receive()) {
       auto decoded = PeerRootApi::Parse(packet->data);
-      if (!decoded || drop_all) {
+      if (!decoded || drop_all || decoded->header.token == blocked_session) {
         continue;
       }
       bool from_server = packet->source.port == target_.port &&
@@ -2079,10 +2092,11 @@ class DelayedProxy {
       AddressPort destination;
       if (from_server) {
         auto client = clients_.find(decoded->header.token);
-        if (client == clients_.end()) {
+        if (client == clients_.end() && !reverse_endpoint) {
           continue;
         }
-        destination = client->second;
+        destination =
+            client == clients_.end() ? *reverse_endpoint : client->second;
         if (loss && decoded->method == PeerMethod::kRecord &&
             ((++downstream_[decoded->header.token] / 2) % 3) != 0) {
           continue;
@@ -2091,8 +2105,12 @@ class DelayedProxy {
         clients_[decoded->header.token] = packet->source;
         destination = target_;
       }
+      auto delay = latency_;
+      if (decoded->header.token == delayed_session) {
+        delay += std::chrono::milliseconds{20};
+      }
       pending_.push_back(
-          {Clock::now() + latency_, destination, std::move(packet->data)});
+          {Clock::now() + delay, destination, std::move(packet->data)});
     }
     auto now = Clock::now();
     std::erase_if(pending_, [&](auto const& packet) {
@@ -2107,6 +2125,8 @@ class DelayedProxy {
   }
   bool loss{};
   bool drop_all{};
+  std::optional<AddressPort> reverse_endpoint;
+  Uid delayed_session{}, blocked_session{};
 
  private:
   struct Pending {
@@ -2122,6 +2142,95 @@ class DelayedProxy {
   std::vector<Pending> pending_;
 };
 #  if AE_ENABLE_PING
+void test_ReciprocalUdpDialsKeepTheLiveSessionOnOneSocketPair() {
+  using std::chrono::milliseconds;
+  Authority ca;
+  auto a = ca.Issue(), b = ca.Issue();
+  Context context;
+  context.policy->ConfigureRxTimings().ForAllPriorities(
+      RxTimingConf::Every(milliseconds{120}).WithWindow(milliseconds{80}));
+  context.policy->SetOfflineDetectionTimeout(milliseconds{500});
+  PeerSettings settings;
+  settings.app_id = RandomPeerToken();
+  settings.discovery = false;
+  PeerTransport first{AeContext{context}, a, settings, ca.root.public_key,
+                      context.policy.Load()};
+  PeerTransport second{AeContext{context}, b, settings, ca.root.public_key,
+                       context.policy.Load()};
+  auto const peer = b.certificate.uid;
+  DelayedProxy proxy{LoopbackEndpoint(second), milliseconds{1}};
+  first.Connect({peer, proxy.endpoint()});
+  second.Connect({a.certificate.uid, proxy.endpoint()});
+  auto wait = [&](auto predicate) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{4};
+    while (std::chrono::steady_clock::now() < deadline) {
+      proxy.Update();
+      context.scheduler.Update();
+      if (predicate()) {
+        return true;
+      }
+      std::this_thread::sleep_for(milliseconds{1});
+    }
+    return false;
+  };
+  TEST_ASSERT_TRUE(wait([&] { return first.BestPath(peer).has_value(); }));
+  auto const active = *first.BestPath(peer);
+  TEST_ASSERT_TRUE(active.protocol == Protocol::kUdp);
+  // Admit the reciprocal handshake after the first session is in use.
+  // Both token IDs name the same local socket and the same remote endpoint.
+  proxy.reverse_endpoint = LoopbackEndpoint(first);
+  proxy.delayed_session = active.session;
+  Uid other;
+  TEST_ASSERT_TRUE(wait([&] {
+    std::uint64_t active_rtt{}, other_rtt{};
+    for (auto const& client : first.registry().clients()) {
+      for (auto const& path : client.paths) {
+        if (path.uid != peer || !path.connected ||
+            path.protocol != Protocol::kUdp ||
+            path.local_interface_index != active.local_interface_index ||
+            path.local != active.local ||
+            path.local_port != active.local_port ||
+            path.remote.address != active.remote.address ||
+            path.remote.port != active.remote.port ||
+            path.statistics.probes_received < 3 || !path.statistics.rtt_us) {
+          continue;
+        }
+        if (path.session == active.session) {
+          active_rtt = *path.statistics.rtt_us;
+        } else {
+          other = path.session;
+          other_rtt = *path.statistics.rtt_us;
+        }
+      }
+    }
+    return other_rtt > 0 && active_rtt > other_rtt + 15'000;
+  }));
+  PeerPath sent;
+  TEST_ASSERT_TRUE(
+      first.Send(peer, {1}, true, true, nullptr, true, &sent, true));
+  TEST_ASSERT_TRUE(sent.session == active.session);
+  auto selected = first.BestPath(peer);
+  TEST_ASSERT_TRUE(selected && selected->session == active.session);
+
+  // Once this session actually stops answering probes, its live reciprocal
+  // can carry data. Its own delivery proof will be required by the stream.
+  proxy.blocked_session = active.session;
+  TEST_ASSERT_TRUE(wait([&] {
+    auto next = first.BestPath(peer);
+    return next && next->session == other;
+  }));
+  bool received{};
+  Subscription sub = second.path_message_event().Subscribe(
+      [&](Uid const& id, DataBuffer const& data, PeerPath const& ingress) {
+        received |= id == a.certificate.uid && ingress.session == other &&
+                    data == DataBuffer{2};
+      });
+  TEST_ASSERT_TRUE(
+      first.Send(peer, {2}, true, true, nullptr, true, &sent, true));
+  TEST_ASSERT_TRUE(sent.session == other);
+  TEST_ASSERT_TRUE(wait([&] { return received; }));
+}
+
 void test_PeerUsesUserCadenceWindowAndConfirmedConfiguration() {
   Authority ca;
   auto a = ca.Issue(), b = ca.Issue();
@@ -2335,6 +2444,7 @@ int main() {
   RUN_TEST(test_UdpSendClassifiesSocketPressureAsBackpressure);
 #  if AE_ENABLE_PING
   RUN_TEST(test_SharedPingCorrelatesLateAndReplacementAcks);
+  RUN_TEST(test_ReciprocalUdpDialsKeepTheLiveSessionOnOneSocketPair);
   RUN_TEST(test_PeerUsesUserCadenceWindowAndConfirmedConfiguration);
   RUN_TEST(test_ClientPresenceReportsPeerRoutesWithoutAethernet);
 #  endif
