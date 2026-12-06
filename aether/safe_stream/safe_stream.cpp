@@ -56,7 +56,11 @@ SafeStreamConfig SafeStreamConfig::ForAdaptiveTransport(
       .minimum_ack_timeout = ack_timeout,
       .ack_batch_bytes = 16 * 1024,
       .buffer_capacity = 2 * window + 2,
+#if defined(_WIN32)
+      .max_pending_writes = std::max<std::size_t>(1, AE_EVENTS_MAX_COUNT / 4),
+#else
       .max_pending_writes = std::max<std::size_t>(1, AE_EVENTS_MAX_COUNT / 8),
+#endif
   };
 }
 
