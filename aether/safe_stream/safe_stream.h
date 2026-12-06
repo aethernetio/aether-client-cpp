@@ -17,6 +17,7 @@
 #ifndef AETHER_STREAM_API_SAFE_STREAM_H_
 #define AETHER_STREAM_API_SAFE_STREAM_H_
 
+#include <algorithm>
 #include <deque>
 
 #include "aether/actions/action_context.h"
@@ -286,6 +287,15 @@ class SafeStream final : public ByteStream,
   void WriteFailed(IndexType buffer_begin, IndexType failed_index) override {
     CompleteWrites(buffer_begin, failed_index, &SSWriteAction::Rejected);
     ScheduleCreditUpdate();
+  }
+
+  IndexType FailureBoundary(IndexType begin,
+                            IndexType last_sent) const override {
+    auto const write =
+        std::find_if(sswas_.begin(), sswas_.end(), [&](auto const& item) {
+          return Distance(begin, item.first) >= Distance(begin, last_sent);
+        });
+    return write == sswas_.end() ? last_sent : write->first;
   }
 
   void CompleteWrites(IndexType begin, IndexType through,

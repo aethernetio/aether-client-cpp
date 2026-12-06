@@ -87,6 +87,7 @@ class SafeStreamRecvAction {
     }
     if (reset) {
       ack_timer_.Reset();
+      missing_timer_.Reset();
       ack_urgent_ = false;
       pending_ack_bytes_ = 0;
       last_emitted_.reset();
