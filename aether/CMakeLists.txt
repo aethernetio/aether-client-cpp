@@ -254,6 +254,7 @@ if(AE_SUPPORT_ADAPTIVE_DATAGRAM)
   target_sources(${TARGET_NAME} PRIVATE
     adaptive_datagram/adaptive_datagram_stream.cpp
     adaptive_datagram/rate_controller.cpp
+    adaptive_datagram/repeat_datagram_stream.cpp
     client_messages/p2p_adaptive_datagram_stream.cpp)
 endif()
 

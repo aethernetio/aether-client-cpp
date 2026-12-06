@@ -139,6 +139,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     std::size_t size;
     TimePoint mature_at;
     TimePoint sent_at;
+    TimePoint queued_at;
     bool on_time{false};
     bool confirmed_missing{false};
     bool ack_gap{false};
@@ -317,10 +318,12 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         [](auto const& w) { return !w->submitted && !w->is_finished(); }));
   }
 
-  WriteAction& Write(DataBuffer&& data) {
+  WriteAction& Write(DataBuffer&& data, std::uint64_t* tracked = nullptr,
+                     std::optional<Duration> limit = std::nullopt) {
+    if (tracked) { *tracked = 0; }
     auto const info = Info();
     if (!info.is_writable || data.empty() ||
-        data.size() > info.max_element_size ||
+        data.size() > info.max_element_size || (limit && *limit == Duration{}) ||
         sequence == std::numeric_limits<std::uint64_t>::max()) {
       ++stats.rejected;
       if (!failed || failed->is_finished()) {
@@ -329,7 +332,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       return *failed;
     }
     auto const now = clock();
-    auto const lifetime = config.DatagramLifetime();
+    auto const lifetime =
+        std::min(config.DatagramLifetime(), limit.value_or(Duration::max()));
     Datagram packet{
         {adaptive_datagram_stream_internal::Micros(now), 0, lifetime.count()},
         config.session_id,
@@ -340,6 +344,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     pending.push_back(std::make_unique<PendingWrite>(context, std::move(packet),
                                                      now + lifetime));
     ++stats.accepted;
+    if (tracked) { *tracked = sequence; }
     Wake(now);
     return *pending.back();
   }
@@ -529,11 +534,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
   void Tick() {
     auto const epoch = link_epoch;
     auto const now = clock();
-    auto const lifetime = config.DatagramLifetime();
     auto const queue_was_full = Queued() >= config.max_queue_packets;
     // Reap actions only on a later scheduler turn, after their terminal event.
     pending.remove_if([](auto const& w) { return w->is_finished(); });
     for (auto& w : pending) {
+      auto const lifetime = Duration{w->packet.lifetime_us};
       if (!w->submitted &&
           (w->cancelled ||
            now + std::min(latest_path_latency, lifetime / 2) >= w->deadline)) {
@@ -581,7 +586,7 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
     auto const queue_age = it == pending.end()
                                ? Duration{0}
                                : adaptive_datagram_stream_internal::Elapsed(
-                                     now, (*it)->deadline - lifetime);
+                                     now, (*it)->deadline - Duration{(*it)->packet.lifetime_us});
     auto const sender_active = it != pending.end() || had_flights;
     if (!sender_active) {
       measurement_saw_idle_ = true;
@@ -610,7 +615,8 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         w.packet.sent_at_us = adaptive_datagram_stream_internal::Micros(now);
         flights.push_back(Flight{w.packet.sequence, message_sequence,
                                  w.packet.payload.size(),
-                                 w.deadline + config.feedback_timeout, now});
+                                 w.deadline + config.feedback_timeout, now,
+                                 w.deadline - Duration{w.packet.lifetime_us}});
         ++flight_credit;
         next_probe = now + config.feedback_timeout;
         submitted = true;
@@ -859,11 +865,10 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
         auto const local_receive =
             adaptive_datagram_stream_internal::LocalPeerTime(
                 feedback.received_at_us, config.peer_clock_offset_us);
-        auto const queued = deadline - config.DatagramLifetime();
         auto const age = adaptive_datagram_stream_internal::Difference(
             local_receive,
             static_cast<std::int64_t>(
-                adaptive_datagram_stream_internal::Micros(queued)));
+                adaptive_datagram_stream_internal::Micros(f.queued_at)));
         f.latency =
             Duration{static_cast<Duration::rep>(std::clamp<std::int64_t>(
                 age, 0, std::numeric_limits<Duration::rep>::max()))};
@@ -995,6 +1000,11 @@ void AdaptiveDatagramStream::Unlink() {
 }
 WriteAction& AdaptiveDatagramStream::Write(DataBuffer&& data) {
   return impl_->Write(std::move(data));
+}
+WriteAction& AdaptiveDatagramStream::WriteTracked(
+    DataBuffer&& data, std::uint64_t& sequence,
+    std::optional<Duration> lifetime) {
+  return impl_->Write(std::move(data), &sequence, lifetime);
 }
 StreamInfo AdaptiveDatagramStream::stream_info() const { return impl_->Info(); }
 AdaptiveDatagramStream::StreamUpdateEvent const&
