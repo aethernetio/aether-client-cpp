@@ -44,6 +44,10 @@ class P2pAdaptiveDatagramStream final : public ByteIStream {
   AE_CLASS_NO_COPY_MOVE(P2pAdaptiveDatagramStream);
 
   WriteAction& Write(DataBuffer&& data) override;
+  // Sequence is zero on local rejection. A lifetime caps this attempt's
+  // admission-to-delivery budget, including time in the Adaptive queue.
+  WriteAction& WriteTracked(DataBuffer&& data, std::uint64_t& sequence,
+                            std::optional<Duration> lifetime = std::nullopt);
   StreamInfo stream_info() const override;
   StreamUpdateEvent const& stream_update_event() override;
   OutDataEvent const& out_data_event() override;

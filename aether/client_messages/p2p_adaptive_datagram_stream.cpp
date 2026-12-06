@@ -119,6 +119,11 @@ P2pAdaptiveDatagramStream::~P2pAdaptiveDatagramStream() = default;
 WriteAction& P2pAdaptiveDatagramStream::Write(DataBuffer&& data) {
   return impl_->adaptive.Write(std::move(data));
 }
+WriteAction& P2pAdaptiveDatagramStream::WriteTracked(
+    DataBuffer&& data, std::uint64_t& sequence,
+    std::optional<Duration> lifetime) {
+  return impl_->adaptive.WriteTracked(std::move(data), sequence, lifetime);
+}
 StreamInfo P2pAdaptiveDatagramStream::stream_info() const {
   return impl_->adaptive.stream_info();
 }
