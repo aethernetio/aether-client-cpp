@@ -160,6 +160,66 @@ void RestartDiscardsIncompleteOuterFrame() {
                            expected.size());
 }
 
+void ExhaustedWriteRecoversAtTheNextMessageBoundary() {
+  TestContext context;
+  auto now = Now();
+  constexpr auto tick = std::chrono::milliseconds{1};
+  auto sender_wire = std::make_shared<MockWriteStream>(context, 80);
+  auto receiver_wire = std::make_shared<MockWriteStream>(context, 80);
+  SafeStreamConfig config{128, 512, 2, 15 * tick, 0 * tick, 3 * tick, true};
+  P2pSafeStream sender{context, config, sender_wire};
+  P2pSafeStream receiver{context, config, receiver_wire};
+  std::vector<DataBuffer> messages;
+  MultiSubscription subscriptions;
+  bool cut = false;
+  bool cut_after_next_datagram = false;
+  subscriptions +=
+      sender_wire->on_write_event().Subscribe([&](DataBuffer& bytes) {
+        if (!cut) {
+          receiver_wire->WriteOut(bytes);
+          cut = std::exchange(cut_after_next_datagram, false);
+        }
+      });
+  subscriptions += receiver_wire->on_write_event().Subscribe(
+      [&](DataBuffer& bytes) { sender_wire->WriteOut(bytes); });
+  subscriptions += receiver.out_data_event().Subscribe(
+      [&](DataBuffer const& data) { messages.push_back(data); });
+  auto wait = [&](auto condition) {
+    for (int i = 0; i != 2500 && !condition(); ++i) {
+      context.Update(now += tick);
+    }
+    return condition();
+  };
+  auto write_succeeded = false;
+  auto send = [&](DataBuffer message) {
+    subscriptions += sender.Write(std::move(message))
+                         .status_event()
+                         .Subscribe([&](auto status) {
+                           write_succeeded =
+                               status == WriteAction::Status::kSuccess;
+                         });
+  };
+  send({'a'});
+  TEST_ASSERT_TRUE(
+      wait([&] { return write_succeeded && messages.size() == 1; }));
+  cut_after_next_datagram = true;
+  bool failed = false;
+  subscriptions += sender.Write(DataBuffer(400, 'x'))
+                       .status_event()
+                       .Subscribe([&](auto status) {
+                         failed = status == WriteAction::Status::kFail;
+                       });
+  // This command was queued but no byte could enter the old full window.
+  send({'n', 'e', 'w'});
+  TEST_ASSERT_TRUE(wait([&] { return failed; }));
+  cut = false;
+  write_succeeded = false;
+  TEST_ASSERT_TRUE(
+      wait([&] { return write_succeeded && messages.size() == 2; }));
+  TEST_ASSERT_TRUE(
+      (messages == std::vector<DataBuffer>{{'a'}, {'n', 'e', 'w'}}));
+}
+
 void WireDeltaRoundTripsAtFourByteLimit() {
   constexpr auto kShortBoundary = SafeStreamWireDelta::kWireTier0;
   constexpr auto kMediumBoundary = SafeStreamWireDelta::kMaxBoundaryCode;
@@ -316,6 +376,8 @@ int test_p2p_restart_framing() {
   RUN_TEST(ae::test_p2p_restart_framing::
                RepeatedResetMarkerKeepsCurrentPartialMessage);
   RUN_TEST(ae::test_p2p_restart_framing::RestartDiscardsIncompleteOuterFrame);
+  RUN_TEST(ae::test_p2p_restart_framing::
+               ExhaustedWriteRecoversAtTheNextMessageBoundary);
   RUN_TEST(ae::test_p2p_restart_framing::WireDeltaRoundTripsAtFourByteLimit);
   RUN_TEST(ae::test_p2p_restart_framing::WindowTooLargeForBufferIsRejected);
   RUN_TEST(ae::test_p2p_restart_framing::WindowAboveWireLimitIsRejected);

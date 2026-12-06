@@ -57,6 +57,9 @@ class ISafeStreamSendActionDelegate {
                                  IndexType ack_index) = 0;
   virtual void WriteStopped(IndexType buffer_begin, IndexType stop_index) = 0;
   virtual void WriteFailed(IndexType buffer_begin, IndexType failed_index) = 0;
+  virtual IndexType FailureBoundary(IndexType, IndexType last_sent) const {
+    return last_sent;
+  }
 };
 
 class SafeStreamSendAction {
@@ -332,8 +335,7 @@ class SafeStreamSendAction {
       // If any error over empty buffer
       if (res.error() != 0) {
         AETHER_TELED_ERROR("Chunk send error!");
-        // reject to send all chunks before the failed one
-        RejectSend(failed_end);
+        RejectSend();
       }
       return;
     }
@@ -359,17 +361,22 @@ class SafeStreamSendAction {
     EnqueueRepeatTimeout();
   }
 
-  void RejectSend(IndexType end_index) {
-    // send failed for a chunk
-    delegate_->WriteFailed(sending_buffer_.begin(), end_index);
-
+  void RejectSend() {
+    auto const begin = sending_buffer_.begin();
+    auto const last_attempted = last_sent_ == begin ? begin : last_sent_ - 1;
+    // A cumulative ACK may have been lost after the peer read later bytes.
+    // Drop the attempted prefix through a whole write and resume at a reset
+    // marker. Sending a suffix without a reset leaves a permanent gap.
+    auto const end_index = delegate_->FailureBoundary(begin, last_attempted);
     sending_buffer_.Erase(end_index + 1);
     sending_chunks_.RemoveUpTo(last_sent_ - 1);
     sending_chunks_.set_buffer_begin(sending_buffer_.begin());
     last_sent_ = sending_buffer_.begin();
     retry_.reset();
-    // try sending next
+    repeat_timer_.Reset();
+    init_state_ = true;
     EnqueueSend();
+    delegate_->WriteFailed(begin, end_index);
   }
 
   WriteAction& PushData(CircularBufferImpl::DSpan const& dspan,
