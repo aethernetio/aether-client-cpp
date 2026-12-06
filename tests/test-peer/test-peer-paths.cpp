@@ -291,6 +291,23 @@ void test_TcpWinsThenConfirmedUdpRetiresItAndTcpRecovers() {
            !right.BestPath(a.certificate.uid, false, true, false);
   }));
   TEST_ASSERT_FALSE(left.SendOnPath(peer, initial.session, {3}));
+  // Rediscover the same UDP pair through an explicit endpoint. Its normal
+  // route priority takes effect while a punch-only stream retains its session.
+  auto punched = left.BestPath(peer);
+  TEST_ASSERT_TRUE(punched && punched->route == PeerRoute::kHolePunch);
+  left.Connect({peer, relay});
+  TEST_ASSERT_TRUE(wait([&] {
+    auto direct = left.BestPath(peer, false, true, false);
+    return direct && direct->protocol == Protocol::kUdp &&
+           direct->route == PeerRoute::kDirectIp &&
+           direct->session != punched->session;
+  }));
+  PeerPath sent;
+  TEST_ASSERT_TRUE(left.Send(peer, {4}, true, true, nullptr, true, &sent));
+  TEST_ASSERT_TRUE(sent.route == PeerRoute::kDirectIp);
+  auto punch_only = left.BestPath(peer, false, false, true);
+  TEST_ASSERT_TRUE(punch_only && punch_only->session == punched->session);
+  TEST_ASSERT_TRUE(wait([&] { return delivery.size() == 3; }));
   forward_udp = false;
   TEST_ASSERT_TRUE(wait(
       [&] {
@@ -300,10 +317,11 @@ void test_TcpWinsThenConfirmedUdpRetiresItAndTcpRecovers() {
       },
       std::chrono::seconds{6}));
   TEST_ASSERT_TRUE(left.Send(peer, {3}));
-  TEST_ASSERT_TRUE(wait([&] { return delivery.size() == 3; }));
+  TEST_ASSERT_TRUE(wait([&] { return delivery.size() == 4; }));
   TEST_ASSERT_TRUE((delivery == std::vector<std::pair<Protocol, DataBuffer>>{
                                     {Protocol::kTcp, {1}},
                                     {Protocol::kUdp, {2}},
+                                    {Protocol::kUdp, {4}},
                                     {Protocol::kTcp, {3}}}));
 }
 #  endif

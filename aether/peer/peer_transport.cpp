@@ -2,6 +2,7 @@
 #include "aether/peer/peer_transport.h"
 #if AE_SUPPORT_P2P
 #  include <algorithm>
+#  include <array>
 #  include <bit>
 #  include <chrono>
 #  include <limits>
@@ -57,6 +58,7 @@ int Priority(PeerRoute route) {
 struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   using Clock = peer_transport_internal::Clock;
   using Time = peer_transport_internal::Time;
+  static constexpr std::size_t kMaxPaths = 64;
   struct Path {
     explicit Path(AeContext context) : acknowledgements{context} {}
     std::size_t socket{};
@@ -406,7 +408,8 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       return p->outgoing && !p->session->ready();
     });
     for (std::size_t walked = 0;
-         walked < combinations && pending < 24 && paths.size() < 64; ++walked) {
+         walked < combinations && pending < 24 && paths.size() < kMaxPaths;
+         ++walked) {
       auto const slot = dial_cursor % combinations;
       dial_cursor = (slot + 1) % combinations;
       auto const pair = slot / carriers;
@@ -582,7 +585,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   bool MakePunchRoom(Uid const& peer) {
 #  if AE_SUPPORT_HOLE_PUNCH
 
-    if (paths.size() < 64 &&
+    if (paths.size() < kMaxPaths &&
         std::count_if(paths.begin(), paths.end(), [](auto const& path) {
           return path->route == PeerRoute::kHolePunch;
         }) < 32) {
@@ -615,15 +618,77 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     return false;
 #  endif
   }
+  struct UdpPreference {
+    Uid selected{};
+    Uid challenger{};
+    std::uint64_t challenger_probes{};
+  };
+  struct Candidate {
+    Path* path;
+    int priority;
+
+    auto Rank() const {
+      return std::tuple{path->view.protocol == Protocol::kUdp, priority,
+                        -peer_transport_internal::Score(path->view)};
+    }
+
+    bool SharesUdpPair(Path const& other) const {
+      return path->view.protocol == Protocol::kUdp &&
+             path->socket == other.socket &&
+             peer_transport_internal::SameEndpoint(path->endpoint,
+                                                   other.endpoint);
+    }
+
+    void Merge(Candidate const& other, Uid const& selected) {
+      auto const& session = other.path->view.session;
+      auto const& previous = path->view.session;
+      if (other.priority > priority ||
+          (other.priority == priority && previous != selected &&
+           (session == selected || session < previous))) {
+        *this = other;
+      }
+    }
+  };
+
+  static Path* PreferUdp(UdpPreference& preference, Candidate const& best,
+                         Candidate const* current) {
+    if (current != nullptr && current != &best &&
+        current->priority == best.priority) {
+      // Require a meaningful advantage across two actual probe samples.
+      // Repeated reads and writes cannot advance this decision.
+      constexpr double kChallengerScoreRatio = 0.9;
+      double const score = peer_transport_internal::Score(best.path->view);
+      if (score >= kChallengerScoreRatio *
+                       peer_transport_internal::Score(current->path->view)) {
+        preference.challenger = {};
+        return current->path;
+      }
+      auto const probes = best.path->view.statistics.probes_received;
+      if (preference.challenger != best.path->view.session) {
+        preference.challenger = best.path->view.session;
+        preference.challenger_probes = probes;
+        return current->path;
+      }
+      if (probes == preference.challenger_probes) {
+        return current->path;
+      }
+    }
+    preference = {best.path->view.session};
+    return best.path;
+  }
+
   Path* Best(Uid const& uid, bool lan = true, bool direct_ip = true,
              bool hole_punching = true, std::span<Path* const> excluded = {},
-             bool udp_only = false) const {
-    Path* best{};
+             bool udp_only = false) {
+    auto const key =
+        std::pair{uid, PeerRouteMask(lan, direct_ip, hole_punching)};
+    auto const preference = udp_preferences.find(key);
+    auto const selected = preference == udp_preferences.end()
+                              ? Uid{}
+                              : preference->second.selected;
+    std::array<Candidate, kMaxPaths> candidates;
+    auto end = candidates.begin();
     for (auto const& p : paths) {
-      if (std::find(excluded.begin(), excluded.end(), p.get()) !=
-          excluded.end()) {
-        continue;
-      }
       if ((udp_only && p->view.protocol != Protocol::kUdp) || !Connected(*p) ||
           p->view.uid != uid) {
         continue;
@@ -635,16 +700,45 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
            (!AE_SUPPORT_HOLE_PUNCH || !hole_punching))) {
         continue;
       }
-      auto rank = [](PeerPath const& view) {
-        return std::tuple{view.protocol == Protocol::kUdp,
-                          peer_transport_internal::Priority(view.route),
-                          -peer_transport_internal::Score(view)};
-      };
-      if (!best || rank(p->view) > rank(best->view)) {
-        best = p.get();
+      // Keep a usable session on each socket pair before comparing different
+      // paths. A reciprocal dial arriving later must not reset delivery proof.
+      Candidate const next{p.get(),
+                           peer_transport_internal::Priority(p->route)};
+      if (p->view.protocol == Protocol::kUdp) {
+        auto duplicate = std::find_if(
+            candidates.begin(), end,
+            [&](auto const& candidate) { return candidate.SharesUdpPair(*p); });
+        if (duplicate != end) {
+          duplicate->Merge(next, selected);
+          continue;
+        }
+      }
+      *end++ = next;
+    }
+    Candidate const* best{};
+    Candidate const* current{};
+    for (auto const& candidate : std::span{candidates.begin(), end}) {
+      auto* path = candidate.path;
+      // A blocked UDP socket stays blocked for its other session as well.
+      if (std::find(excluded.begin(), excluded.end(), path) != excluded.end()) {
+        continue;
+      }
+      if (path->view.session == selected) {
+        current = &candidate;
+      }
+      if (best == nullptr || candidate.Rank() > best->Rank()) {
+        best = &candidate;
       }
     }
-    return best;
+    if (best == nullptr) {
+      return nullptr;
+    }
+    if (best->path->view.protocol != Protocol::kUdp || !excluded.empty()) {
+      return best->path;
+    }
+    auto& state = preference == udp_preferences.end() ? udp_preferences[key]
+                                                      : preference->second;
+    return PreferUdp(state, *best, current);
   }
   void ProbeOutcome(Path& path, bool lost) {
     path.loss_window =
@@ -660,6 +754,15 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
     connectivity.RemovePeerRxWindow(path.schedule_id);
     if (path.view.uid.empty()) {
       return;
+    }
+    auto pref = udp_preferences.lower_bound({path.view.uid, 0});
+    while (pref != udp_preferences.end() &&
+           pref->first.first == path.view.uid) {
+      if (pref->second.selected == path.view.session) {
+        pref = udp_preferences.erase(pref);
+      } else {
+        ++pref;
+      }
     }
     if (retired.size() >= 128) {
       retired.erase(retired.begin());
@@ -874,7 +977,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   void PollTcp() {
     for (std::size_t i = 0; i < listeners.size(); ++i) {
       while (listeners[i] && incoming_tcp.size() < 16 &&
-             incoming_tcp.size() + paths.size() < 64) {
+             incoming_tcp.size() + paths.size() < kMaxPaths) {
         auto stream = listeners[i]->Accept();
         if (!stream) {
           break;
@@ -903,7 +1006,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
           packet->header.app != settings.app_id ||
           packet->method != PeerMethod::kTcpHello ||
           !PeerDecode(packet->body, discovery_instance, hello) ||
-          paths.size() >= 64) {
+          paths.size() >= kMaxPaths) {
         continue;
       }
       auto const lan = !discovery_instance.empty();
@@ -997,7 +1100,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       }
     }
     if (!path) {
-      if (packet->method != PeerMethod::kHello || paths.size() >= 64 ||
+      if (packet->method != PeerMethod::kHello || paths.size() >= kMaxPaths ||
           socket_lanes[index] != PunchLane::kStandard) {
         return;
       }
@@ -1462,6 +1565,7 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   std::vector<IncomingTcp> incoming_tcp;
 #  endif
   std::vector<std::unique_ptr<Path>> paths;
+  std::map<std::pair<Uid, std::uint8_t>, UdpPreference> udp_preferences;
   std::vector<PeerPath> retired;
   std::map<Uid, bool> keep_backups;
   std::map<Uid, std::uint8_t> tcp_policies;
@@ -1532,7 +1636,7 @@ bool PeerTransport::Send(Uid const& uid, DataBuffer const& data, bool lan,
   if (result) {
     *result = PeerSendResult::kError;
   }
-  std::array<Impl::Path*, 64> attempted{};
+  std::array<Impl::Path*, Impl::kMaxPaths> attempted{};
   std::size_t attempted_count{};
   // Backpressure tries another ready path without changing presence.
   // A failed immediate send tries the next already authenticated path.
