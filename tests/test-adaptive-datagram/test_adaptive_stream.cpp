@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "aether/adaptive_datagram/adaptive_datagram_protocol.h"
 #include "aether/adaptive_datagram/adaptive_datagram_stream.h"
 #include "aether/adaptive_datagram/receipt_page.h"
 #include "aether/client_messages/p2p_adaptive_datagram_stream.h"
@@ -33,13 +34,21 @@ namespace ae::test_adaptive_stream {
 using Config = adaptive_datagram::Config;
 using Transport = UdpTransport<EmulatedDatagramSocket, 16>;
 
+// These fixtures share an exact simulated clock and count individual wire
+// packets. Tests of clock discovery below give each peer its own clock.
+Config KnownClock(Config config) {
+  config.auto_clock_sync = false;
+  return config;
+}
+
 struct Pair {
   explicit Pair(Config config = {})
       : network{12345},
         first_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 0}},
         second_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 1}},
-        first{context, config, [this] { return network.now(); }},
-        second{context, PeerConfig(config), [this] { return network.now(); }} {
+        first{context, KnownClock(config), [this] { return network.now(); }},
+        second{context, KnownClock(PeerConfig(config)),
+               [this] { return network.now(); }} {
     first.LinkOut(first_udp);
     second.LinkOut(second_udp);
     subscriptions += second.out_data_event().Subscribe(
@@ -47,6 +56,7 @@ struct Pair {
   }
   static Config PeerConfig(Config config) {
     config.session_id += 1;
+    config.peer_clock_offset_us = -config.peer_clock_offset_us;
     return config;
   }
   void Step() {
@@ -224,6 +234,276 @@ void test_LateDataIsNotDeliveredToApplication() {
   TEST_ASSERT_TRUE(pair.first.rate_bytes_per_second() == 51200);
   TEST_ASSERT_TRUE(pair.first.metrics().rtt >= 150ms);
   TEST_ASSERT_TRUE(pair.first.metrics().rtt < 200ms);
+}
+
+struct IndependentClockPair {
+  explicit IndependentClockPair(bool block_reverse = false) {
+    forward.delay = 8ms;
+    reverse.delay = 32ms;
+    reverse.blackhole = block_reverse;
+    network.SetProfile(0, forward);
+    network.SetProfile(1, reverse);
+    first.LinkOut(first_udp);
+    second.LinkOut(second_udp);
+    received_subscription = second.out_data_event().Subscribe(
+        [this](auto const& data) { received.push_back(data); });
+  }
+
+  TimePoint FirstNow() const { return network.now() + 30s; }
+  TimePoint SecondNow() const { return network.now() + second_clock_epoch; }
+
+  void Run(unsigned milliseconds) {
+    for (unsigned i = 0; i < milliseconds; ++i) {
+      network.AdvanceTo(network.now() + 1ms);
+      for (unsigned pass = 0; pass < 4; ++pass) {
+        first_context.Update(FirstNow());
+        second_context.Update(SecondNow());
+      }
+    }
+  }
+
+  TestContext first_context;
+  TestContext second_context;
+  EmulatedDatagramNetwork network{12345};
+  std::chrono::seconds second_clock_epoch{37s};
+  EmulatedDatagramProfile forward;
+  EmulatedDatagramProfile reverse;
+  Transport first_udp{first_context, AddressPort{},
+                      EmulatedDatagramSocket{network, 0}};
+  Transport second_udp{second_context, AddressPort{},
+                       EmulatedDatagramSocket{network, 1}};
+  AdaptiveDatagramStream first{first_context, Config{},
+                               [this] { return FirstNow(); }};
+  AdaptiveDatagramStream second{second_context, Pair::PeerConfig(Config{}),
+                                [this] { return SecondNow(); }};
+  std::vector<DataBuffer> received;
+  Subscription received_subscription;
+};
+
+void AssertClockCovers(AdaptiveDatagramStream const& stream,
+                       std::int64_t true_offset_us) {
+  auto const estimate = stream.peer_clock_estimate();
+  TEST_ASSERT_TRUE(estimate.has_value());
+  auto const bound = estimate->uncertainty.count();
+  TEST_ASSERT_TRUE(estimate->offset_us - bound <= true_offset_us);
+  TEST_ASSERT_TRUE(true_offset_us <= estimate->offset_us + bound);
+  // A 40 ms asymmetric round trip bounds the error by approximately half
+  // the round trip. The lower bound rules out a spurious exact estimate.
+  TEST_ASSERT_TRUE(estimate->uncertainty >= 10ms);
+  TEST_ASSERT_TRUE(estimate->uncertainty <= 25ms);
+}
+
+void test_AutoClockDeliversDuringBootstrapAndTracksBothEndsOnOneWayTraffic() {
+  IndependentClockPair pair{true};
+  pair.first.Write(DataBuffer{1});
+  pair.Run(25);
+  TEST_ASSERT_EQUAL(1, pair.received.size());
+  TEST_ASSERT_FALSE(pair.first.peer_clock_estimate().has_value());
+  TEST_ASSERT_FALSE(pair.second.peer_clock_estimate().has_value());
+
+  pair.reverse.blackhole = false;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.Run(1500);
+  AssertClockCovers(pair.first, -7'000'000);
+  AssertClockCovers(pair.second, 7'000'000);
+  pair.first.Write(DataBuffer{2});
+  pair.Run(200);
+  TEST_ASSERT_EQUAL(2, pair.received.size());
+  TEST_ASSERT_TRUE(pair.first.statistics().delivered >= 1);
+
+  // With a measured clock, a definitely expired packet must still be dropped.
+  pair.forward.delay = 180ms;
+  pair.network.SetProfile(0, pair.forward);
+  pair.first.Write(DataBuffer{3});
+  pair.Run(300);
+  TEST_ASSERT_EQUAL(2, pair.received.size());
+}
+
+void test_AutoClockRejectsPriorRouteResponseAndRecalibrates() {
+  IndependentClockPair pair;
+  pair.first.Write(DataBuffer{1});
+  pair.Run(1500);
+  AssertClockCovers(pair.first, -7'000'000);
+
+  // Keep the response to the first route change in flight while changing
+  // the route again. No response to a new probe can arrive during blackout.
+  pair.reverse.delay = 140ms;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.first.OnPathChanged();
+  TEST_ASSERT_FALSE(pair.first.peer_clock_estimate().has_value());
+  pair.Run(35);
+  pair.reverse.blackhole = true;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.first.OnPathChanged();
+  pair.Run(250);
+  TEST_ASSERT_FALSE(pair.first.peer_clock_estimate().has_value());
+
+  pair.reverse.delay = 32ms;
+  pair.reverse.blackhole = false;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.Run(1500);
+  AssertClockCovers(pair.first, -7'000'000);
+}
+
+void test_AutoClockExpiresWithoutFreshResponseAndRecovers() {
+  IndependentClockPair pair;
+  pair.Run(1500);
+  auto const initial = pair.first.peer_clock_estimate();
+  TEST_ASSERT_TRUE(initial.has_value());
+  pair.reverse.blackhole = true;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.Run(3000);
+  auto const aging = pair.first.peer_clock_estimate();
+  TEST_ASSERT_TRUE(aging.has_value());
+  TEST_ASSERT_TRUE(aging->measured_at == initial->measured_at);
+  TEST_ASSERT_TRUE(aging->uncertainty > initial->uncertainty);
+  pair.Run(17500);
+  TEST_ASSERT_FALSE(pair.first.peer_clock_estimate().has_value());
+
+  pair.reverse.blackhole = false;
+  pair.network.SetProfile(1, pair.reverse);
+  for (unsigned i = 0; i < 5500 && !pair.first.peer_clock_estimate(); ++i) {
+    pair.Run(1);
+  }
+  AssertClockCovers(pair.first, -7'000'000);
+  TEST_ASSERT_TRUE(pair.first.peer_clock_estimate()->measured_at > initial->measured_at);
+}
+
+void test_AutoClockPreservesTightBoundAcrossQueueingAndRelearnsAfterClockStep() {
+  IndependentClockPair pair;
+  pair.forward.delay = pair.reverse.delay = 4ms;
+  pair.network.SetProfile(0, pair.forward);
+  pair.network.SetProfile(1, pair.reverse);
+  pair.Run(1500);
+  auto const initial = pair.first.peer_clock_estimate();
+  TEST_ASSERT_TRUE(initial.has_value());
+  TEST_ASSERT_TRUE(initial->uncertainty < 8ms);
+
+  pair.reverse.blackhole = true;
+  pair.network.SetProfile(1, pair.reverse);
+  pair.Run(7500);
+  pair.reverse.blackhole = false;
+  pair.forward.delay = 150ms;
+  pair.reverse.delay = 1500ms;
+  pair.network.SetProfile(0, pair.forward);
+  pair.network.SetProfile(1, pair.reverse);
+  unsigned replies{};
+  constexpr std::uint8_t kClockReplyMethod = 7;
+  Subscription observe = pair.first_udp.out_data_event().Subscribe(
+      [&](auto const& wire) {
+        if (!wire.empty() && wire.front() == kClockReplyMethod) ++replies;
+      });
+  pair.Run(5000);
+  TEST_ASSERT_TRUE(replies > 0);
+  auto const age = pair.FirstNow() - initial->measured_at;
+  TEST_ASSERT_TRUE(age > 10s && age < 20s);
+  auto const queued = pair.first.peer_clock_estimate();
+  TEST_ASSERT_TRUE(queued.has_value());
+  // The new interval spans the entire previous one. Even allowing drift,
+  // a 0.8 s half-RTT should not replace the existing millisecond bound.
+  TEST_ASSERT_TRUE(queued->uncertainty < 30ms);
+  TEST_ASSERT_INT64_WITHIN(2'000, initial->offset_us, queued->offset_us);
+  TEST_ASSERT_INT64_WITHIN(queued->uncertainty.count(), -7'000'000,
+                           queued->offset_us);
+
+  pair.second_clock_epoch += 2s;
+  pair.forward.delay = pair.reverse.delay = 4ms;
+  pair.network.SetProfile(0, pair.forward);
+  pair.network.SetProfile(1, pair.reverse);
+  auto const step_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      pair.FirstNow().time_since_epoch()).count();
+  std::uint64_t post_step_token{};
+  bool matched_reply{};
+  MultiSubscription trace;
+  trace += pair.second_udp.out_data_event().Subscribe([&](DataBuffer wire) {
+    auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
+    MessageId method{};
+    adaptive_datagram::ClockProbe probe;
+    if (!post_step_token && !ar.Load(method).IsErr() && method == 6 &&
+        !ar.Load(probe).IsErr() && probe.sent_at_us > static_cast<std::uint64_t>(step_us)) {
+      post_step_token = probe.token;
+    }
+  });
+  trace += pair.first_udp.out_data_event().Subscribe([&](DataBuffer wire) {
+    auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
+    MessageId method{};
+    adaptive_datagram::ClockReply reply;
+    if (post_step_token && !ar.Load(method).IsErr() && method == kClockReplyMethod &&
+        !ar.Load(reply).IsErr() && reply.probe.token == post_step_token) {
+      matched_reply = true;
+    }
+  });
+  for (unsigned i = 0; i < 5500 && !matched_reply; ++i) {
+    pair.Run(1);
+  }
+  TEST_ASSERT_TRUE(post_step_token != 0 && matched_reply);
+  auto const corrected = pair.first.peer_clock_estimate();
+  TEST_ASSERT_TRUE(corrected.has_value());
+  TEST_ASSERT_TRUE(corrected->measured_at > initial->measured_at);
+  TEST_ASSERT_TRUE(corrected->uncertainty < 8ms);
+  TEST_ASSERT_INT64_WITHIN(corrected->uncertainty.count(), -9'000'000,
+                           corrected->offset_us);
+}
+
+void test_ClockBoundAllowsOnlyPlausibleNegativeAges() {
+  for (auto bound : {Duration{0ms}, Duration{10ms}}) {
+    Config config;
+    // The clocks are actually equal. Our estimated sender-to-receiver
+    // conversion is +15ms, making a 10ms transit appear about 5ms negative.
+    config.peer_clock_offset_us = -15000;
+    config.peer_clock_uncertainty = bound;
+    config.latency_target_percentile = 95;
+    Pair pair{config};
+    pair.first.Write(DataBuffer{1});
+    pair.Run(200);
+    bool const plausible = bound != Duration{};
+    TEST_ASSERT_EQUAL_UINT32(plausible, pair.received.size());
+    TEST_ASSERT_EQUAL_UINT32(!plausible, pair.first.statistics().late);
+    TEST_ASSERT_EQUAL_UINT32(plausible, pair.first.metrics().percentile_latency_samples);
+  }
+}
+
+void test_ClockBoundAllowsBorderlineAgeButNotDefiniteExpiry() {
+  Config config;
+  config.peer_clock_uncertainty = 10ms;
+  Pair pair{config};
+  EmulatedDatagramProfile profile;
+  profile.delay = 104ms;
+  pair.network.SetProfile(0, profile);
+  pair.first.Write(DataBuffer{1});
+  pair.Run(200);
+  TEST_ASSERT_EQUAL_UINT32(1, pair.received.size());
+  profile.delay = 120ms;
+  pair.network.SetProfile(0, profile);
+  pair.first.Write(DataBuffer{2});
+  pair.Run(200);
+  TEST_ASSERT_EQUAL_UINT32(1, pair.received.size());
+  TEST_ASSERT_EQUAL_UINT32(1, pair.first.statistics().late);
+}
+
+void test_ClockBoundRequiresDefiniteReportCoverageAfterDeadline() {
+  for (auto bound : {Duration{0ms}, Duration{40ms}}) {
+    Config config;
+    config.peer_clock_uncertainty = bound;
+    Pair pair{config};
+    EmulatedDatagramProfile link;
+    link.blackhole = true;
+    pair.network.SetProfile(0, link);
+    pair.first.Write(DataBuffer{1});
+    pair.Run(5);
+    link.blackhole = false;
+    pair.network.SetProfile(0, link);
+    pair.first.Write(DataBuffer{2});
+    pair.Run(115);
+    // Every remaining gap report is lost. The last received report was
+    // just past the first packet's nominal 100ms deadline, within 40ms.
+    link.blackhole = true;
+    pair.network.SetProfile(1, link);
+    pair.Run(650);
+    TEST_ASSERT_EQUAL_UINT32(1, pair.received.size());
+    TEST_ASSERT_EQUAL_UINT32(bound == Duration{}, pair.first.statistics().lost);
+    TEST_ASSERT_EQUAL_UINT32(bound != Duration{}, pair.first.statistics().unconfirmed);
+  }
 }
 
 void test_PercentileAllowsLateTailUpToTheAdvertisedLifetime() {
@@ -768,7 +1048,8 @@ struct HeldDatagramStream final : ByteIStream {
 
 struct HeldWriteFixture {
   explicit HeldWriteFixture(Config config)
-      : lower{context, now}, stream{context, config, [this] { return now; }} {
+      : lower{context, now},
+        stream{context, KnownClock(config), [this] { return now; }} {
     stream.LinkOut(lower);
   }
   void Advance(Duration duration = 1ms) {
@@ -886,6 +1167,13 @@ int test_adaptive_stream() {
   RUN_TEST(test_IdleStreamStartsAndResumesAtItsPreviousRate);
   RUN_TEST(test_DuplicatesAndReorderingDoNotDuplicateMessages);
   RUN_TEST(test_LateDataIsNotDeliveredToApplication);
+  RUN_TEST(test_AutoClockDeliversDuringBootstrapAndTracksBothEndsOnOneWayTraffic);
+  RUN_TEST(test_AutoClockRejectsPriorRouteResponseAndRecalibrates);
+  RUN_TEST(test_AutoClockExpiresWithoutFreshResponseAndRecovers);
+  RUN_TEST(test_AutoClockPreservesTightBoundAcrossQueueingAndRelearnsAfterClockStep);
+  RUN_TEST(test_ClockBoundAllowsOnlyPlausibleNegativeAges);
+  RUN_TEST(test_ClockBoundAllowsBorderlineAgeButNotDefiniteExpiry);
+  RUN_TEST(test_ClockBoundRequiresDefiniteReportCoverageAfterDeadline);
   RUN_TEST(test_PercentileAllowsLateTailUpToTheAdvertisedLifetime);
   RUN_TEST(test_LostFeedbackIsRepeatedWithoutDuplicatingPayload);
   RUN_TEST(test_SelectiveAckReturnsCreditWhileTheFirstPacketIsMissing);

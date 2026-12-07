@@ -44,6 +44,18 @@ struct DeliveryResult {
   DeliveryStatus status;
   std::size_t payload_bytes;
   Duration latency;
+  // Sender-side elapsed time from lower Write to the first selective ACK.
+  // Present only for a network receipt from the current carrier route.
+  struct AckTiming {
+    Duration round_trip;
+    std::uint64_t path_generation;
+  };
+  std::optional<AckTiming> ack_timing{};
+};
+struct PeerClockEstimate {
+  std::int64_t offset_us;  // Local clock minus peer clock.
+  Duration uncertainty;
+  TimePoint measured_at;
 };
 struct StreamStatistics {
   std::uint64_t accepted{};
@@ -75,6 +87,7 @@ class AdaptiveDatagramStream final : public ByteIStream {
  public:
   using Clock = std::function<TimePoint()>;
   using DeliveryEvent = Event<void(adaptive_datagram::DeliveryResult const&)>;
+  using HandoffEvent = Event<void(std::uint64_t, TimePoint)>;
 
   AdaptiveDatagramStream(AeContext const& context,
                          adaptive_datagram::Config config, Clock clock = {});
@@ -84,6 +97,10 @@ class AdaptiveDatagramStream final : public ByteIStream {
   void LinkOut(ByteIStream& stream);
   void Unlink();
   WriteAction& Write(DataBuffer&& data) override;
+  // Sequence is zero on local rejection. A lifetime caps this attempt's
+  // admission-to-delivery budget, including time in the Adaptive queue.
+  WriteAction& WriteTracked(DataBuffer&& data, std::uint64_t& sequence,
+                            std::optional<Duration> lifetime = std::nullopt);
   StreamInfo stream_info() const override;
   StreamUpdateEvent const& stream_update_event() override;
   OutDataEvent const& out_data_event() override;
@@ -91,6 +108,11 @@ class AdaptiveDatagramStream final : public ByteIStream {
   // Notify the controller of a carrier route switch that preserves LinkState.
   void OnPathChanged();
   DeliveryEvent const& delivery_event();
+  // Producer sequence (as returned by WriteTracked) and local handoff time.
+  HandoffEvent const& handoff_event();
+  std::uint64_t path_generation() const;
+  // Empty during automatic bootstrap or after the last sample has expired.
+  std::optional<adaptive_datagram::PeerClockEstimate> peer_clock_estimate() const;
   adaptive_datagram::StreamStatistics statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;
   std::uint64_t rate_bytes_per_second() const;

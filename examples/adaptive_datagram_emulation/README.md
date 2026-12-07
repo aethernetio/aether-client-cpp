@@ -96,10 +96,9 @@ application deadlines, bounded queues and scheduler capacity. CSVs expose
 transition losses and unknown outcomes; these tests do not prove Internet
 fairness, optimal capacity, or a loss guarantee for an arbitrary network.
 
-Both peers and the task scheduler use the same injected virtual clock here,
-with an explicitly known peer offset of zero. Real peers require a known clock
-offset supplied through `peer_clock_offset_us`; RTT divided by two does not
-establish one-way timing. The injected clock and scheduler must share a timebase.
+Both peers and the task scheduler use the same injected virtual clock here.
+On separate devices Adaptive measures the peer clock offset and its uncertainty
+automatically. An injected local clock and its scheduler must share a timebase.
 When connecting through Æther, give each adaptive session a dedicated
 datagram-preserving `P2pStream`. This example does not implement a general
 multiplexer for unrelated sessions or protocol traffic.

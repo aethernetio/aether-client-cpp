@@ -818,8 +818,28 @@ void RateController::UpdateLossTrend(TimePoint now, bool lower_blocked,
     if (high >= 2 && loss > limit) {
       auto const scale = std::max(limit, 0.001);
       auto const slope_factor = 1 + std::clamp(slope / scale, -0.25, 0.50);
-      auto const cut = std::clamp((0.012 + 0.015 * (loss - limit) / scale) * slope_factor,
-                                  0.005, 0.045);
+      auto cut = std::clamp((0.012 + 0.015 * (loss - limit) / scale) * slope_factor,
+                            0.005, 0.045);
+      // Provisional ACK gaps can clear after reordering. A larger step needs
+      // sustained *final* losses in two previous send cohorts, as well as
+      // excessive loss at the current rate. Include unresolved gaps in the
+      // denominator only: they cannot qualify a cohort for this cut.
+      auto severe_loss = std::min(latest_loss, loss);
+      for (int age = 1; age <= 2; ++age) {
+        auto const* bin = bin_at(trend.history, end - age);
+        if (!bin || bin->packets < config_.min_samples) {
+          severe_loss = 0;
+          break;
+        }
+        severe_loss = std::min(severe_loss, double(bin->lost) /
+                                                double(bin->packets + bin->gaps));
+      }
+      if (severe_loss > limit + std::max(0.15, limit * 0.5)) {
+        // At steady delivery capacity, the fractional adjustment towards
+        // the loss budget is (loss-limit)/(1-limit). Move partway there.
+        auto const adjustment = 0.5 * (severe_loss - limit) / (1.0 - limit);
+        cut = std::max(cut, std::min(0.15, adjustment));
+      }
       if (latest->gaps) {
         ++metrics_.ack_gap_backoffs;
       }
