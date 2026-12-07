@@ -12,8 +12,8 @@ namespace ae {
 class P2pAdaptiveDatagramStream;
 
 struct VersionedUnorderedConfig {
-  // Used on each new route. With enough selective receipts the retry interval
-  // becomes P95 of the last 100 sender-side ACK round trips plus headroom.
+  // Used on each new route until sufficient ACK samples arrive. Both the
+  // transport round trip and complete-version ACK delay inform the retry.
   Duration initial_retry_delay{500ms};
   // Per endpoint, independently for each direction. Keys retain a version
   // watermark for this session. Capacity rejection leaves the old value live.
@@ -28,6 +28,9 @@ struct VersionedUnorderedStatistics {
   std::size_t rtt_samples{};
   std::size_t pending_versions{};
   std::uint64_t retry_rounds{};
+  std::size_t completion_ack_samples{};
+  Duration
+      completion_ack_delay{};  // Full-version ACK delay estimate with headroom.
 };
 
 // One instance on each end of a dedicated Adaptive session. A key identifies

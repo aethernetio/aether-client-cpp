@@ -413,8 +413,85 @@ void UniqueRttSamplesUseActualAttemptAndSlideAtOneHundred() {
   auto const p95 = recent[94];
   TEST_ASSERT_TRUE(p95 <
                    *std::max_element(measured.begin(), measured.begin() + 30));
-  TEST_ASSERT_EQUAL_UINT32((p95 + std::max(Duration{5ms}, p95 / 8)).count(),
-                           p.tx.statistics().retry_delay.count());
+  auto const statistics = p.tx.statistics();
+  TEST_ASSERT_EQUAL_UINT32(100, statistics.completion_ack_samples);
+  auto const transport_delay = p95 + std::max(Duration{5ms}, p95 / 8);
+  TEST_ASSERT_TRUE(statistics.retry_delay ==
+                   std::max(transport_delay, statistics.completion_ack_delay));
+}
+
+void test_DelayedVersionAckExtendsAnAlreadyArmedRetry() {
+  Pair p;
+  for (Key key = 1; key <= 5; ++key) {
+    p.Send(key, 1, {1});
+    p.Run(35);
+  }
+  TEST_ASSERT_EQUAL_UINT32(5, p.tx.statistics().completion_ack_samples);
+  TEST_ASSERT_TRUE(p.tx.statistics().retry_delay < 80ms);
+
+  // Both first attempts reach the wire. Their full receipts are held while
+  // the transport is unwritable, so queued retries cannot bias the sample.
+  std::map<Key, DataBuffer> held;
+  p.a_wire.allow = [&](WireFrame frame, DataBuffer const& bytes) {
+    if (frame.type == WireFrame::kAck) {
+      held.try_emplace(frame.key, bytes);
+      return false;
+    }
+    return true;
+  };
+  p.Send(20, 1, {2});
+  p.Send(21, 1, {3});
+  p.Run(5);
+  p.a_wire.Writable(false);
+  p.Run(160);
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 20).size());
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 21).size());
+  TEST_ASSERT_EQUAL_UINT32(2, held.size());
+  p.a_wire.output.Emit(held.at(20));
+  auto const learned = p.tx.statistics();
+  TEST_ASSERT_EQUAL_UINT32(6, learned.completion_ack_samples);
+  TEST_ASSERT_TRUE(learned.completion_ack_delay >= 150ms);
+  TEST_ASSERT_TRUE(learned.retry_delay >= learned.completion_ack_delay);
+  // Key 21's old deadline has passed. Unblocking the socket should apply
+  // the new completion estimate before handing a retry to the carrier.
+  p.a_wire.Writable(true);
+  p.Run(5);
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 21).size());
+  p.a_wire.output.Emit(held.at(21));
+  TEST_ASSERT_EQUAL_UINT32(7, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(7, p.values.size());
+}
+
+void test_RepeatedlyMissingVersionAckBacksOff() {
+  Pair p{{80ms}};
+  DataBuffer first_ack;
+  p.a_wire.allow = [&](WireFrame frame, DataBuffer const& data) {
+    if (frame.type == WireFrame::kAck && first_ack.empty()) {
+      first_ack = data;
+    }
+    return false;
+  };
+  p.Send(9, 1, {1});
+  for (int ms = 0; ms < 380 && p.tx.statistics().retry_rounds < 2; ++ms) {
+    p.Run(1);
+  }
+  auto const frames = p.a_wire.Frames(WireFrame::kPart, 9);
+  TEST_ASSERT_TRUE(frames.size() >= 3);
+  auto const first_interval = frames[1].first - frames[0].first;
+  auto const next_interval = frames[2].first - frames[1].first;
+  TEST_ASSERT_TRUE(first_interval >= 80ms);
+  TEST_ASSERT_TRUE(next_interval > first_interval);
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().completion_ack_samples);
+  TEST_ASSERT_EQUAL_UINT32(1, p.values.size());
+  TEST_ASSERT_TRUE(p.done.empty());
+  // The ACK may belong to any copy. A receipt just after the latest retry
+  // must not make the sender's own backoff look like path service time.
+  TEST_ASSERT_FALSE(first_ack.empty());
+  auto const delay_before_ack = p.tx.statistics().completion_ack_delay;
+  p.a_wire.output.Emit(first_ack);
+  TEST_ASSERT_EQUAL_UINT32(1, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().completion_ack_samples);
+  TEST_ASSERT_TRUE(p.tx.statistics().completion_ack_delay == delay_before_ack);
 }
 
 void RouteSwitchDropsOldRttSamplesAndKeepsPendingDelivery() {
@@ -430,13 +507,16 @@ void RouteSwitchDropsOldRttSamplesAndKeepsPendingDelivery() {
   TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 20).size());
   p.a->OnPathChanged();
   TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().rtt_samples);
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().completion_ack_samples);
   TEST_ASSERT_TRUE(p.tx.statistics().retry_delay == 500ms);
   p.Run(75);
   TEST_ASSERT_EQUAL_UINT32(9, p.done.size());
   TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().rtt_samples);
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().completion_ack_samples);
   p.Send(21, 1, {3});
   p.Run(75);
   TEST_ASSERT_EQUAL_UINT32(1, p.tx.statistics().rtt_samples);
+  TEST_ASSERT_EQUAL_UINT32(1, p.tx.statistics().completion_ack_samples);
 }
 
 void DelayedNetworkAckIsTimedAgainstItsOwnAttempt() {
@@ -557,6 +637,8 @@ int main() {
   RUN_TEST(ReprioritizationOrdersBothNewDataAndReadyRetries);
   RUN_TEST(BackpressuredAckPrecedesApplicationAndSupersededCallbacksAreSkipped);
   RUN_TEST(UniqueRttSamplesUseActualAttemptAndSlideAtOneHundred);
+  RUN_TEST(test_DelayedVersionAckExtendsAnAlreadyArmedRetry);
+  RUN_TEST(test_RepeatedlyMissingVersionAckBacksOff);
   RUN_TEST(RouteSwitchDropsOldRttSamplesAndKeepsPendingDelivery);
   RUN_TEST(DelayedNetworkAckIsTimedAgainstItsOwnAttempt);
   RUN_TEST(BidirectionalTrafficCompletesEachKeyInBothDirections);

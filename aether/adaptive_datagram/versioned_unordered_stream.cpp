@@ -119,6 +119,13 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     std::optional<std::uint64_t> ready_ticket{};
     std::optional<Deadlines::iterator> deadline{};
     bool retry{};
+    // Start a logical measurement once the entire original version is on
+    // the transport. Never attribute a receipt to a particular retry.
+    std::optional<TimePoint> first_full_handoff{};
+    std::optional<TimePoint> last_retry_handoff{};
+    bool mixed_route{};
+    std::optional<TimePoint> wait_from{};
+    Duration backoff{};
   };
   struct Receiving {
     Version version{};
@@ -192,6 +199,7 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
         config{config},
         clock{clock ? std::move(clock) : AdaptiveDatagramStream::Clock{Now}},
         timings{config.initial_retry_delay},
+        completions{config.initial_retry_delay},
         received{context},
         acknowledged{context} {}
 
@@ -204,13 +212,21 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     }
     route = current;
     timings.Reset();
+    completions.Reset();
     // Old samples and old deadlines describe the old path. Keep the values and
     // pending new work; give outstanding acknowledgements a fresh interval.
-    auto const due = clock() + timings.delay();
+    auto const now = clock();
     deadlines.clear();
     for (auto& [key, item] : sending) {
+      item.mixed_route = item.mixed_route ||
+                         item.first_full_handoff.has_value() ||
+                         item.offset != 0 || item.retry;
+      item.backoff = Duration{};
+      if (item.wait_from) {
+        item.wait_from = now;
+      }
       if (item.deadline) {
-        item.deadline = deadlines.emplace(due, key);
+        item.deadline = deadlines.emplace(now + RetryDelay(), key);
       }
     }
   }
@@ -293,8 +309,40 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     return true;
   }
 
+  Duration RetryDelay() const {
+    return std::max(timings.delay(), completions.delay());
+  }
+
+  TimePoint RetryAt(Sending const& item) const {
+    return *item.wait_from + std::max(RetryDelay(), item.backoff);
+  }
+
   void Wait(Key key, Sending& item, TimePoint from) {
-    item.deadline = deadlines.emplace(from + timings.delay(), key);
+    item.wait_from = from;
+    item.deadline = deadlines.emplace(RetryAt(item), key);
+  }
+
+  void RecordCompletion(Sending const& item) {
+    if (item.mixed_route || !item.first_full_handoff) {
+      return;
+    }
+    // After a retransmission the ACK can be for either copy. Time since
+    // the most recent handoff is a lower bound. Use it only to extend the
+    // estimate; counting our own retry wait as service time inflates RTO
+    // on a path with genuine packet loss.
+    auto const from =
+        item.last_retry_handoff.value_or(*item.first_full_handoff);
+    auto const now = clock();
+    if (now < from) {
+      return;
+    }
+    auto const us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now - from);
+    auto const sample =
+        std::min(us, std::chrono::microseconds{Duration::max()});
+    if (!item.last_retry_handoff || sample > completions.delay()) {
+      completions.Record(std::chrono::duration_cast<Duration>(sample));
+    }
   }
 
   void HandedOff(std::uint64_t sequence, TimePoint at) {
@@ -316,11 +364,23 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
       }
     } else {
       auto& item = sending.at(attempt.key);
-      if (item.retry && item.offset == 0) {
-        ++retry_rounds;
+      if (item.retry) {
+        item.last_retry_handoff = at;
+        if (item.offset == 0) {
+          ++retry_rounds;
+          // Limit only the extra backoff. A slower measured ACK path can
+          // still raise the base timeout above four seconds.
+          item.backoff =
+              2 * std::min(Duration{2s}, std::max(item.backoff, RetryDelay()));
+        }
       }
+      item.wait_from.reset();
       item.offset += attempt.bytes;
       if (item.offset == item.bytes.size()) {
+        if (!item.first_full_handoff) {
+          item.first_full_handoff = at;
+          item.last_retry_handoff.reset();
+        }
         Wait(attempt.key, item, at);
       } else {
         MarkReady(attempt.key, item);
@@ -372,6 +432,17 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
   void SendNext(std::size_t mtu) {
     if (mtu < kPrefix) {
       return;
+    }
+    // A queued retry may have waited behind other keys while a longer
+    // completion delay was learned. Reconsider it before spending bandwidth.
+    while (!ready.empty()) {
+      auto const key = std::get<2>(*ready.begin());
+      auto& item = sending.at(key);
+      if (!item.wait_from || RetryAt(item) <= clock()) {
+        break;
+      }
+      RemoveReady(key, item);
+      item.deadline = deadlines.emplace(RetryAt(item), key);
     }
     // A continuously busy reverse direction and a busy local producer must
     // both make progress within the same Adaptive pacing budget.
@@ -439,6 +510,11 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
       auto& item = sending.at(key);
       deadlines.erase(deadlines.begin());
       item.deadline.reset();
+      auto const due = RetryAt(item);
+      if (due > now) {
+        item.deadline = deadlines.emplace(due, key);
+        continue;
+      }
       item.offset = 0;
       item.retry = true;
       MarkReady(key, item);
@@ -475,6 +551,8 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     if (frame[0] == kComplete && frame.size() == kPrefix) {
       auto it = sending.find(key);
       if (it != sending.end() && it->second.version == version) {
+        ObserveRoute();
+        RecordCompletion(it->second);
         RemoveSending(key, it->second);
         Pump();
         acknowledged.Emit(key, version);
@@ -539,6 +617,7 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
   VersionedUnorderedConfig config;
   AdaptiveDatagramStream::Clock clock;
   AckTimings timings;
+  AckTimings completions;
   ReceivedEvent received;
   AcknowledgedEvent acknowledged;
   std::shared_ptr<ByteIStream> transport;
@@ -591,8 +670,9 @@ VersionedUnorderedStream::acknowledged_event() const {
   return impl_->acknowledged;
 }
 VersionedUnorderedStatistics VersionedUnorderedStream::statistics() const {
-  return {impl_->timings.delay(), impl_->timings.count(), impl_->sending.size(),
-          impl_->retry_rounds};
+  return {impl_->RetryDelay(),        impl_->timings.count(),
+          impl_->sending.size(),      impl_->retry_rounds,
+          impl_->completions.count(), impl_->completions.delay()};
 }
 }  // namespace ae
 #endif  // AE_SUPPORT_ADAPTIVE_DATAGRAM
