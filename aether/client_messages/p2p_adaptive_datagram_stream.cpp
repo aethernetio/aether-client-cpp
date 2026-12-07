@@ -17,6 +17,7 @@
 #include "aether/client_messages/p2p_adaptive_datagram_stream.h"
 
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #include "aether/write_action/failed_write_action.h"
@@ -58,13 +59,17 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
   void UpdatePath() {
     auto const path = p2p.InspectSendPathTransport();
     if (!IsSupportedSendPath(path)) {
-      direct_path.reset();
+      current_route.reset();
       return;
     }
-    if (direct_path && *direct_path != path.direct_udp_endpoint) {
+    auto route =
+        std::tuple{path.direct_session, path.relay_for_payload,
+                   path.relay_for_payload ? path.relay_route_generation : 0};
+    auto const changed = current_route && *current_route != route;
+    current_route = route;
+    if (changed) {
       adaptive.OnPathChanged();
     }
-    direct_path = path.direct_udp_endpoint;
   }
 
   WriteAction& Write(DataBuffer&& data) override {
@@ -103,7 +108,7 @@ struct P2pAdaptiveDatagramStream::Impl final : ByteIStream {
   std::optional<FailedWriteAction> failed;
   AdaptiveDatagramStream adaptive;
   Subscription receive;
-  std::optional<bool> direct_path;
+  std::optional<std::tuple<Uid, bool, std::uint64_t>> current_route;
   Subscription route_update;
 };
 
@@ -139,6 +144,13 @@ void P2pAdaptiveDatagramStream::Restream() { impl_->adaptive.Restream(); }
 AdaptiveDatagramStream::DeliveryEvent const&
 P2pAdaptiveDatagramStream::delivery_event() {
   return impl_->adaptive.delivery_event();
+}
+AdaptiveDatagramStream::HandoffEvent const&
+P2pAdaptiveDatagramStream::handoff_event() {
+  return impl_->adaptive.handoff_event();
+}
+std::uint64_t P2pAdaptiveDatagramStream::path_generation() const {
+  return impl_->adaptive.path_generation();
 }
 adaptive_datagram::StreamStatistics P2pAdaptiveDatagramStream::statistics()
     const {
