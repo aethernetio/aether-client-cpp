@@ -29,9 +29,8 @@ namespace ae {
 
 // Owns a dedicated P2pStream and adapts independent datagrams without retries
 // or ordering. Both peers must use this protocol on their receive port. The
-// local context/client must outlive the stream. Supply a known peer clock
-// offset for one-way deadlines; a common clock is sufficient for two clients in
-// one process. A linked TCP or mixed UDP/TCP send path is rejected, including
+// local context/client must outlive the stream. Adaptive measures the peer
+// clock on the active route. A linked TCP or mixed UDP/TCP path is rejected, including
 // after failover.
 class P2pAdaptiveDatagramStream final : public ByteIStream {
  public:
@@ -56,6 +55,7 @@ class P2pAdaptiveDatagramStream final : public ByteIStream {
   AdaptiveDatagramStream::DeliveryEvent const& delivery_event();
   AdaptiveDatagramStream::HandoffEvent const& handoff_event();
   std::uint64_t path_generation() const;
+  std::optional<adaptive_datagram::PeerClockEstimate> peer_clock_estimate() const;
   adaptive_datagram::StreamStatistics statistics() const;
   std::array<TransportStatistics, kPeerRouteCount> transport_statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;

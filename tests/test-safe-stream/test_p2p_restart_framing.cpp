@@ -317,6 +317,9 @@ void RepetitionDelivery(bool short_outage, bool drop_feedback = false) {
   Transport tx_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 0}};
   Transport rx_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 1}};
   adaptive_datagram::Config tx_config;
+  // Both Adaptive peers run on network.now(). Only repetition traffic may
+  // enter the black hole when counting exactly two lost copies below.
+  tx_config.auto_clock_sync = false;
   tx_config.session_id = 11;
   tx_config.peer_session_id = 12;
   auto rx_config = tx_config;

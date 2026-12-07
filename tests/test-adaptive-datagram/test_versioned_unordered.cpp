@@ -24,6 +24,7 @@ struct WireFrame {
   Key key{};
   Version version{};
   std::uint32_t offset{};
+  std::vector<std::pair<Key, Version>> receipts{};
 };
 template <typename T>
 T ReadLE(DataBuffer const& data, std::size_t offset) {
@@ -57,8 +58,12 @@ WireFrame Inspect(DataBuffer const& bytes) {
   if (data[0] == 0x11 && data.size() >= 25) {
     frame.type = WireFrame::kPart;
     frame.offset = ReadLE<std::uint32_t>(data, 21);
-  } else if (data[0] == 0x12 && data.size() == 17) {
+  } else if ((data[0] == 0x12 && data.size() == 17) ||
+             (data[0] == 0x13 && (data.size() - 1) % 16 == 0)) {
     frame.type = WireFrame::kAck;
+    for (std::size_t pos = 1; pos < data.size(); pos += 16)
+      frame.receipts.emplace_back(ReadLE<Key>(data, pos),
+                                  ReadLE<Version>(data, pos + 8));
   }
   return frame;
 }
@@ -99,10 +104,21 @@ struct Tap final : ByteIStream {
   std::vector<std::pair<TimePoint, WireFrame>> Frames(WireFrame::Type type,
                                                       Key key) const {
     std::vector<std::pair<TimePoint, WireFrame>> result;
-    std::copy_if(wire.begin(), wire.end(), std::back_inserter(result),
-                 [&](auto const& p) {
-                   return p.second.type == type && p.second.key == key;
-                 });
+    for (auto const& entry : wire) {
+      if (entry.second.type != type) continue;
+      if (type == WireFrame::kAck) {
+        for (auto const& receipt : entry.second.receipts) {
+          if (receipt.first != key) continue;
+          auto match = entry;
+          match.second.key = key;
+          match.second.version = receipt.second;
+          result.push_back(std::move(match));
+          break;
+        }
+      } else if (entry.second.key == key) {
+        result.push_back(entry);
+      }
+    }
     return result;
   }
 
@@ -118,20 +134,20 @@ struct Tap final : ByteIStream {
 };
 
 struct Pair {
-  static adaptive_datagram::Config Config(std::uint64_t session) {
+  static adaptive_datagram::Config Config(std::uint64_t session, Duration lifetime = 4s) {
     adaptive_datagram::Config config;
     config.session_id = session;
-    config.latency_target = 4s;
+    config.latency_target = lifetime;
     config.initial_rate_bytes_per_second = config.max_rate_bytes_per_second;
     return config;
   }
-  explicit Pair(VersionedUnorderedConfig cfg = {})
+  explicit Pair(VersionedUnorderedConfig cfg = {}, Duration reverse_lifetime = 4s)
       : a_wire{context, net, 0},
         b_wire{context, net, 1},
         a{std::make_shared<AdaptiveDatagramStream>(
             context, Config(1), [this] { return net.now(); })},
         b{std::make_shared<AdaptiveDatagramStream>(
-            context, Config(2), [this] { return net.now(); })},
+            context, Config(2, reverse_lifetime), [this] { return net.now(); })},
         tx{context, a, cfg, [this] { return net.now(); }},
         rx{context, b, cfg, [this] { return net.now(); }} {
     EmulatedDatagramProfile link;
@@ -223,15 +239,60 @@ void LostCompletionAckIsRepeatedWithoutSecondDelivery() {
   TEST_ASSERT_TRUE(p.done.empty());
   TEST_ASSERT_EQUAL_UINT32(1, p.tx.statistics().rtt_samples);
   TEST_ASSERT_EQUAL_UINT32(1, p.tx.statistics().pending_versions);
+  // Suppress all logical reports, including the idle tail repair, until
+  // the sender has exercised its data retransmission fallback.
+  p.Run(270);
+  TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 8).size());
   lose_ack = false;
-  p.Run(350);
+  p.Run(790);
   TEST_ASSERT_EQUAL_UINT32(1, p.done.size());
   TEST_ASSERT_EQUAL_UINT32(1, p.values.size());
   TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 8).size());
-  TEST_ASSERT_EQUAL_UINT32(2, p.b_wire.Frames(WireFrame::kAck, 8).size());
+  TEST_ASSERT_TRUE(p.b_wire.Frames(WireFrame::kAck, 8).size() >= 2);
   p.Run(1000);
   TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 8).size());
   TEST_ASSERT_FALSE(p.tx.SetPriority(8, 3, SendPriority::kRealtime));
+}
+
+void FullReportCoversEightNewAndSixteenPreviousVersions() {
+  Pair p;
+  for (Key base = 1; base <= 17; base += 8) {
+    p.b_wire.Writable(false);
+    for (Key key = base; key < base + 8; ++key) p.Send(key, 1, {1});
+    p.Run(35);
+    p.b_wire.Writable(true);
+    p.Run(35);
+  }
+  auto reports = p.b_wire.Frames(WireFrame::kAck, 24);
+  TEST_ASSERT_FALSE(reports.empty());
+  std::set<std::pair<Key, Version>> covered(
+      reports.back().second.receipts.begin(),
+      reports.back().second.receipts.end());
+  TEST_ASSERT_EQUAL_UINT32(24, covered.size());
+  TEST_ASSERT_EQUAL_UINT32(24, p.done.size());
+  TEST_ASSERT_TRUE(p.ack_before_application);
+}
+
+void NextReportRecoversLostCompletionWithoutDataRetry() {
+  Pair p;
+  bool dropped = false;
+  p.a_wire.allow = [&](WireFrame f, auto const&) {
+    if (f.type == WireFrame::kAck && f.receipts.size() == 1 &&
+        f.key == 1) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  };
+  p.Send(1, 1, {1});
+  p.Run(35);
+  TEST_ASSERT_TRUE(dropped);
+  TEST_ASSERT_TRUE(p.done.empty());
+  p.Send(2, 1, {2});
+  p.Run(50);
+  TEST_ASSERT_EQUAL_UINT32(2, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(2, p.values.size());
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().retry_rounds);
 }
 
 void LogicalCompletionSurvivesLossOfAdaptiveFeedback() {
@@ -243,6 +304,73 @@ void LogicalCompletionSurvivesLossOfAdaptiveFeedback() {
   p.Run(700);
   TEST_ASSERT_EQUAL_UINT32(1, p.done.size());
   TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().rtt_samples);
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().retry_rounds);
+}
+
+void LostFinalReportIsReplayedWithoutAnotherDataMessage() {
+  Pair p;
+  bool dropped = false;
+  p.a_wire.allow = [&](WireFrame frame, auto const&) {
+    if (!dropped && frame.type == WireFrame::kAck) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  };
+  p.Send(123, 1, {9});
+  p.Run(490);
+  TEST_ASSERT_TRUE(dropped);
+  TEST_ASSERT_EQUAL_UINT32(1, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(1, p.values.size());
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().retry_rounds);
+  auto const reports = p.b_wire.Frames(WireFrame::kAck, 123);
+  TEST_ASSERT_TRUE(reports.size() >= 2);
+  TEST_ASSERT_TRUE(reports.front().second.receipts ==
+                   reports.back().second.receipts);
+  p.Run(2000);
+  TEST_ASSERT_EQUAL_UINT32(reports.size(),
+                           p.b_wire.Frames(WireFrame::kAck, 123).size());
+}
+
+void IdleReportReplayRecoversMoreThanOneFullBatch() {
+  Pair p{{4s}};
+  bool drop_reports = true;
+  p.a_wire.allow = [&](WireFrame frame, auto const&) {
+    return !drop_reports || frame.type != WireFrame::kAck;
+  };
+  for (Key key = 1; key <= 64; ++key) p.Send(key, 1, {7});
+  p.Run(150);
+  TEST_ASSERT_EQUAL_UINT32(64, p.values.size());
+  TEST_ASSERT_TRUE(p.done.empty());
+  drop_reports = false;
+  p.Run(2000);
+  TEST_ASSERT_EQUAL_UINT32(64, p.values.size());
+  TEST_ASSERT_EQUAL_UINT32(64, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().retry_rounds);
+  TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().pending_versions);
+}
+
+void TransportLateForLogicalReportDoesNotReleaseReceipt() {
+  Pair p{{4s}, 20ms};
+  // Measure the clock on the initial symmetric path before introducing a
+  // delay spike. During bootstrap the receiver cannot prove an ACK is late.
+  p.Run(1100);
+  auto const clock = p.a->peer_clock_estimate();
+  TEST_ASSERT_TRUE(clock.has_value());
+  TEST_ASSERT_TRUE(clock->uncertainty < 10ms);
+  EmulatedDatagramProfile reverse;
+  reverse.delay = 60ms;
+  p.net.SetProfile(1, reverse);
+  p.Send(1, 1, {7});
+  p.Run(160);
+  TEST_ASSERT_TRUE(p.b->statistics().late > 0);
+  TEST_ASSERT_EQUAL_UINT32(1, p.values.size());
+  TEST_ASSERT_TRUE(p.done.empty());
+  reverse.delay = 4ms;
+  p.net.SetProfile(1, reverse);
+  p.Run(1800);
+  TEST_ASSERT_EQUAL_UINT32(1, p.values.size());
+  TEST_ASSERT_EQUAL_UINT32(1, p.done.size());
   TEST_ASSERT_EQUAL_UINT32(0, p.tx.statistics().retry_rounds);
 }
 
@@ -351,6 +479,153 @@ void ReprioritizationOrdersBothNewDataAndReadyRetries() {
   TEST_ASSERT_TRUE((keys == std::vector<Key>{2, 1, 1, 2}));
 }
 
+void OverdueRetryKeepsItsAgeWithinItsPriorityClass() {
+  Pair p{{120ms}};
+  p.b_wire.allow = [](WireFrame frame, auto const&) {
+    return frame.type != WireFrame::kPart;
+  };
+  p.Send(7, 1, {7});
+  p.Run(30);
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 7).size());
+
+  // New normal-priority versions enter the ready queue before key 7's
+  // retry becomes eligible. All of them are younger than version (7, 1).
+  p.a_wire.Writable(false);
+  p.Send(8, 1, {8});
+  p.Send(9, 1, {9});
+  p.Send(10, 1, {10}, SendPriority::kInteractive);
+  p.Run(150);
+  p.a_wire.Writable(true);
+  p.Run(30);
+
+  std::vector<Key> order;
+  for (auto const& entry : p.a_wire.wire) {
+    if (entry.second.type == WireFrame::kPart) {
+      order.push_back(entry.second.key);
+    }
+  }
+  TEST_ASSERT_TRUE((order == std::vector<Key>{7, 10, 7, 8, 9}));
+}
+
+void SixfoldTimeoutStartsAtTransportHandoff() {
+  VersionedUnorderedConfig config;
+  config.initial_retry_delay = 80ms;
+  config.retry_delay_multiplier = 6;
+  Pair p{config};
+  p.a_wire.allow = [](WireFrame, auto const&) { return false; };
+  p.a_wire.Writable(false);
+  p.Send(17, 1, {17});
+  p.Run(600);
+  p.a_wire.Writable(true);
+  p.Run(450);
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 17).size());
+  p.Run(45);
+  auto const attempts = p.a_wire.Frames(WireFrame::kPart, 17);
+  TEST_ASSERT_EQUAL_UINT32(2, attempts.size());
+  auto const gap = attempts.back().first - attempts.front().first;
+  TEST_ASSERT_TRUE(gap >= 480ms && gap <= 482ms);
+}
+
+void ConfirmedSinglePartLossRepairsBeforeCompletionTimeout() {
+  VersionedUnorderedConfig config;
+  config.initial_retry_delay = 2s;
+  config.retry_delay_multiplier = 6;
+  Pair p{config};
+  p.Send(1, 1, {1});
+  p.Run(30);
+  bool dropped = false;
+  p.b_wire.allow = [&](WireFrame frame, auto const&) {
+    if (!dropped && frame.type == WireFrame::kPart && frame.key == 2) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  };
+  p.Send(2, 1, {2});
+  p.Run(4030);
+  // A report generated past the four-second datagram lifetime covers
+  // key 2's sequence as missing. Adaptive then classifies its final loss.
+  p.Send(3, 1, {3});
+  p.Run(800);
+  TEST_ASSERT_TRUE(p.a->statistics().lost >= 1);
+  auto const attempts = p.a_wire.Frames(WireFrame::kPart, 2);
+  TEST_ASSERT_EQUAL_UINT32(2, attempts.size());
+  TEST_ASSERT_TRUE(attempts.back().first - attempts.front().first < 5s);
+  TEST_ASSERT_EQUAL_UINT32(3, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(3, p.values.size());
+}
+
+void OverlappingReportsCountDistinctLaterCompletionsForEarlyRepair() {
+  VersionedUnorderedConfig config;
+  config.retry_delay_multiplier = 100;
+  Pair p{config};
+  for (Key key = 1; key <= 5; ++key) {
+    p.Send(key, 1, {1});
+    p.Run(30);
+  }
+  TEST_ASSERT_TRUE(p.tx.statistics().retry_delay >= 500ms);
+  bool dropped = false;
+  p.b_wire.allow = [&](WireFrame frame, auto const&) {
+    if (!dropped && frame.type == WireFrame::kPart && frame.key == 601) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  };
+  p.Send(601, 1, {1});
+  p.Run(30);
+  // Leave space between messages so each report also contains receipts
+  // from earlier reports. Old receipts and numeric key order carry no
+  // evidence that an additional later first attempt arrived.
+  p.Send(13, 1, {2});
+  p.Run(30);
+  p.Send(9, 1, {3});
+  p.Run(30);
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 601).size());
+  p.Send(10, 1, {4});
+  p.Run(50);
+  TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 601).size());
+  TEST_ASSERT_EQUAL_UINT32(9, p.done.size());
+  TEST_ASSERT_EQUAL_UINT32(9, p.values.size());
+}
+
+void MissingLogicalReceiptOfDeliveredDataWaitsForCompletionTimeout() {
+  VersionedUnorderedConfig config;
+  config.retry_delay_multiplier = 100;
+  Pair p{config};
+  for (Key key = 1; key <= 5; ++key) {
+    p.Send(key, 1, {1});
+    p.Run(30);
+  }
+  // Drop every logical report that contains key 42 while allowing lower
+  // Adaptive delivery feedback. Keep blocking idle report repairs too,
+  // until the full-version timer has actually fired on the sender.
+  p.a_wire.allow = [](WireFrame frame, auto const&) {
+    return std::none_of(frame.receipts.begin(), frame.receipts.end(),
+                        [](auto const& receipt) { return receipt.first == 42; });
+  };
+  p.Send(42, 1, {42});
+  p.Run(30);
+  for (Key key = 50; key < 74; ++key) p.Send(key, 1, {1});
+  p.Run(50);
+  p.Send(74, 1, {1});
+  p.Run(50);
+  TEST_ASSERT_TRUE(p.done.size() >= 9);
+  auto target = std::make_pair(Key{42}, Version{1});
+  TEST_ASSERT_TRUE(std::find(p.done.begin(), p.done.end(), target) == p.done.end());
+  TEST_ASSERT_EQUAL_UINT32(1, p.a_wire.Frames(WireFrame::kPart, 42).size());
+  for (int ms = 0; ms < 5000 && p.a_wire.Frames(WireFrame::kPart, 42).size() == 1; ++ms) {
+    p.Run(1);
+  }
+  TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 42).size());
+  TEST_ASSERT_TRUE(std::find(p.done.begin(), p.done.end(), target) == p.done.end());
+  p.a_wire.allow = {};
+  p.Run(500);
+  TEST_ASSERT_TRUE(std::find(p.done.begin(), p.done.end(), target) != p.done.end());
+  TEST_ASSERT_EQUAL_UINT32(2, p.a_wire.Frames(WireFrame::kPart, 42).size());
+  TEST_ASSERT_EQUAL_UINT32(31, p.values.size());
+}
+
 void BackpressuredAckPrecedesApplicationAndSupersededCallbacksAreSkipped() {
   Pair p;
   p.b_wire.Writable(false);
@@ -440,6 +715,7 @@ void test_DelayedVersionAckExtendsAnAlreadyArmedRetry() {
     return true;
   };
   p.Send(20, 1, {2});
+  p.Run(5);  // Keep the two receipts in separate ACK batches.
   p.Send(21, 1, {3});
   p.Run(5);
   p.a_wire.Writable(false);
@@ -630,11 +906,21 @@ int main() {
   UNITY_BEGIN();
   RUN_TEST(MissingFragmentDoesNotBlockAnotherKey);
   RUN_TEST(LostCompletionAckIsRepeatedWithoutSecondDelivery);
+  RUN_TEST(FullReportCoversEightNewAndSixteenPreviousVersions);
+  RUN_TEST(NextReportRecoversLostCompletionWithoutDataRetry);
   RUN_TEST(LogicalCompletionSurvivesLossOfAdaptiveFeedback);
+  RUN_TEST(LostFinalReportIsReplayedWithoutAnotherDataMessage);
+  RUN_TEST(IdleReportReplayRecoversMoreThanOneFullBatch);
+  RUN_TEST(TransportLateForLogicalReportDoesNotReleaseReceipt);
   RUN_TEST(ReplacementSuppressesLateFragmentsAndQueuedOldAttempt);
   RUN_TEST(LateOldCompleteAckCannotFinishNewVersion);
   RUN_TEST(HandoffStartsDeadlineAndPriorityDoesNotMoveIt);
   RUN_TEST(ReprioritizationOrdersBothNewDataAndReadyRetries);
+  RUN_TEST(OverdueRetryKeepsItsAgeWithinItsPriorityClass);
+  RUN_TEST(SixfoldTimeoutStartsAtTransportHandoff);
+  RUN_TEST(ConfirmedSinglePartLossRepairsBeforeCompletionTimeout);
+  RUN_TEST(OverlappingReportsCountDistinctLaterCompletionsForEarlyRepair);
+  RUN_TEST(MissingLogicalReceiptOfDeliveredDataWaitsForCompletionTimeout);
   RUN_TEST(BackpressuredAckPrecedesApplicationAndSupersededCallbacksAreSkipped);
   RUN_TEST(UniqueRttSamplesUseActualAttemptAndSlideAtOneHundred);
   RUN_TEST(test_DelayedVersionAckExtendsAnAlreadyArmedRetry);

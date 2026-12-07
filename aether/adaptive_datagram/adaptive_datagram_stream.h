@@ -52,6 +52,11 @@ struct DeliveryResult {
   };
   std::optional<AckTiming> ack_timing{};
 };
+struct PeerClockEstimate {
+  std::int64_t offset_us;  // Local clock minus peer clock.
+  Duration uncertainty;
+  TimePoint measured_at;
+};
 struct StreamStatistics {
   std::uint64_t accepted{};
   std::uint64_t sent{};
@@ -106,6 +111,8 @@ class AdaptiveDatagramStream final : public ByteIStream {
   // Producer sequence (as returned by WriteTracked) and local handoff time.
   HandoffEvent const& handoff_event();
   std::uint64_t path_generation() const;
+  // Empty during automatic bootstrap or after the last sample has expired.
+  std::optional<adaptive_datagram::PeerClockEstimate> peer_clock_estimate() const;
   adaptive_datagram::StreamStatistics statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;
   std::uint64_t rate_bytes_per_second() const;
