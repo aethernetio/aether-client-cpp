@@ -152,6 +152,10 @@ P2pAdaptiveDatagramStream::handoff_event() {
 std::uint64_t P2pAdaptiveDatagramStream::path_generation() const {
   return impl_->adaptive.path_generation();
 }
+std::optional<adaptive_datagram::PeerClockEstimate>
+P2pAdaptiveDatagramStream::peer_clock_estimate() const {
+  return impl_->adaptive.peer_clock_estimate();
+}
 adaptive_datagram::StreamStatistics P2pAdaptiveDatagramStream::statistics()
     const {
   return impl_->adaptive.statistics();

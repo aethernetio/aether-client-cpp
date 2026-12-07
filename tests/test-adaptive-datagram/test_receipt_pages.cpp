@@ -47,6 +47,9 @@ void test_IndependentPagesRecoverMixedReceiptsAcrossDroppedAndReorderedAcks() {
   Transport tx{context, AddressPort{}, EmulatedDatagramSocket{network, 0}};
   Transport rx{context, AddressPort{}, EmulatedDatagramSocket{network, 1}};
   adaptive_datagram::Config config;
+  // Both endpoints use network.now(). The link drops every other forward
+  // packet; additional clock probes would shift which data packets are lost.
+  config.auto_clock_sync = false;
   config.max_in_flight_packets = 8192;
   config.max_datagram_size = kMtu;
   config.initial_rate_bytes_per_second = config.max_rate_bytes_per_second;
