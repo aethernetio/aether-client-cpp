@@ -148,7 +148,7 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
                                     VersionedUnorderedConfig config,
                                     AdaptiveDatagramStream::Clock clock) {
     if (!lower || config.initial_retry_delay == Duration{} ||
-        config.max_keys == 0 ||
+        config.retry_delay_multiplier == 0 || config.max_keys == 0 ||
         config.max_buffered_bytes < config.max_value_bytes ||
         config.max_value_bytes > std::numeric_limits<std::uint32_t>::max()) {
       throw std::invalid_argument(
@@ -309,12 +309,21 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     return true;
   }
 
-  Duration RetryDelay() const {
+  Duration BaseRetryDelay() const {
     return std::max(timings.delay(), completions.delay());
   }
 
+  Duration ScaleRetryDelay(Duration delay) const {
+    return Duration{static_cast<Duration::rep>(std::min<std::uint64_t>(
+        Duration::max().count(),
+        std::uint64_t{delay.count()} * config.retry_delay_multiplier))};
+  }
+
+  Duration RetryDelay() const { return ScaleRetryDelay(BaseRetryDelay()); }
+
   TimePoint RetryAt(Sending const& item) const {
-    return *item.wait_from + std::max(RetryDelay(), item.backoff);
+    return *item.wait_from +
+           ScaleRetryDelay(std::max(BaseRetryDelay(), item.backoff));
   }
 
   void Wait(Key key, Sending& item, TimePoint from) {
@@ -370,8 +379,8 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
           ++retry_rounds;
           // Limit only the extra backoff. A slower measured ACK path can
           // still raise the base timeout above four seconds.
-          item.backoff =
-              2 * std::min(Duration{2s}, std::max(item.backoff, RetryDelay()));
+          item.backoff = 2 * std::min(Duration{2s},
+                                      std::max(item.backoff, BaseRetryDelay()));
         }
       }
       item.wait_from.reset();

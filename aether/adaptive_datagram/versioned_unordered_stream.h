@@ -21,6 +21,8 @@ struct VersionedUnorderedConfig {
   std::size_t max_value_bytes{1024 * 1024};
   // Payload bytes. Reassembly also uses one coverage bit per byte.
   std::size_t max_buffered_bytes{16 * 1024 * 1024};
+  // Scales the waiting interval for a complete-version ACK.
+  std::uint32_t retry_delay_multiplier{1};
 };
 
 struct VersionedUnorderedStatistics {
