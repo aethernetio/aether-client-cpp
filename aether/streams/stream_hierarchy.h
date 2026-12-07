@@ -12,6 +12,7 @@ class HierarchicalStream final : public ByteIStream {
  public:
   ~HierarchicalStream() override;
   std::uint32_t id() const { return definition_.id; }
+  std::vector<StreamLayer> const& layers() const { return layers_; }
   StreamDefinition const& definition() const { return definition_; }
   StreamSendPolicy sending_policy() const { return sending_; }
   StreamRoutePolicy routing_policy() const { return routing_; }
@@ -35,12 +36,13 @@ class HierarchicalStream final : public ByteIStream {
                      StreamSendPolicy inherited_sending,
                      StreamAdaptivePolicy inherited_adaptive);
   StreamDefinition definition_;
+  std::vector<StreamLayer> layers_;
   StreamSendPolicy sending_;
   StreamRoutePolicy routing_;
   StreamAdaptivePolicy adaptive_;
   Uid destination_;
   std::shared_ptr<ByteIStream> transport_;
-  std::unique_ptr<ByteIStream> delivery_;
+  std::shared_ptr<ByteIStream> delivery_;
   ByteIStream* stream_{};
   std::vector<std::unique_ptr<HierarchicalStream>> children_;
 };

@@ -11,6 +11,7 @@ namespace ae {
 class P2pAdaptiveDatagramStream;
 
 struct RepeatDatagramConfig {
+  static constexpr unsigned kMaxAttempts = 8;
   Duration latency_target{100ms};
   // Includes the original. Applies to each write, including each SafeStream
   // retransmission. Copies are optional and can be skipped under backpressure.

@@ -20,6 +20,7 @@
 #include <cassert>
 #include <map>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -54,7 +55,7 @@ class P2pStream;
 class PrioritySendQueue;
 
 class Client : public Obj {
-  AE_OBJECT(Client, Obj, 1)
+  AE_OBJECT(Client, Obj, 2)
 
   Client();
 
@@ -118,17 +119,27 @@ class Client : public Obj {
         cloud_, server_keys_, connectivity_policy_, client_cloud_manager_);
     dnv(peer_identity_, peer_settings_, stream_definitions_);
   }
-  template <typename Dnv>
-  void Load(Version<0>, Dnv& dnv) {
+  template <std::uint32_t V, typename Dnv>
+  void LoadLegacy(Dnv& dnv) {
     dnv(base_);
     dnv(aether_, client_id_, parent_uid_, uid_, ephemeral_uid_, master_key_,
         cloud_, server_keys_, connectivity_policy_, client_cloud_manager_);
-    std::vector<stream_definition_internal::Version0> definitions;
+    using Definition = std::conditional_t<V == 0, stream_definition_internal::Version0,
+                                          stream_definition_internal::Version1>;
+    std::vector<Definition> definitions;
     dnv(peer_identity_, peer_settings_, definitions);
     stream_definitions_.clear();
     for (auto& definition : definitions) {
       stream_definitions_.push_back(std::move(definition).Upgrade());
     }
+  }
+  template <typename Dnv>
+  void Load(Version<0>, Dnv& dnv) {
+    LoadLegacy<0>(dnv);
+  }
+  template <typename Dnv>
+  void Load(Version<1>, Dnv& dnv) {
+    LoadLegacy<1>(dnv);
   }
   template <typename Dnv>
   void Load(CurrentVersion, Dnv& dnv) {

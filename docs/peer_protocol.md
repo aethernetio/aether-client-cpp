@@ -46,26 +46,36 @@ service from their parent, but have independent logical IDs, delivery state and
 traffic counters. The parent itself can carry data. IDs must be nonzero and unique
 within a client's hierarchy; a hierarchy has at most 64 nodes and depth 16.
 Explicit routing replaces the entire inherited routing policy. Reliability is
-selected per node. Use `kReliableOverAdaptive` for SafeStream over Adaptive
-UDP and `kReliableOverRepeated` to place `RepeatDatagramStream` between them.
-Both peers configure the same delivery mode for an ID. Each node has its own
-SafeStream ordering and retries. The repeated layer schedules up to three
-transmissions per datagram within the adaptive policy's latency target.
-SafeStream repairs any remaining gaps and can deliver beyond that target.
+selected per node. Set `layers` in network-to-application order. Both
+endpoints configure the same stack for a logical stream ID.
 
 ```cpp
+using Layer = ae::StreamLayer;
+
 ae::StreamDefinition commands;
 commands.id = 13;
-commands.delivery = ae::StreamDelivery::kReliableOverAdaptive;
+commands.layers = {Layer::kP2p, Layer::kAdaptive, Layer::kSafe};
 commands.adaptive = ae::StreamAdaptivePolicy{};
 commands.adaptive->latency_target = std::chrono::milliseconds{200};
+
 auto urgent = commands;
 urgent.id = 14;
-urgent.delivery = ae::StreamDelivery::kReliableOverRepeated;
+urgent.layers = {Layer::kP2p, Layer::kAdaptive, Layer::kRepeated, Layer::kSafe};
+urgent.repetition = ae::StreamRepeatPolicy{std::chrono::milliseconds{150}, 3};
 control.children.push_back(commands);
 control.children.push_back(urgent);
 client->ConfigureStreams({control});
 ```
+
+P2P is the base. Adaptive is optional and required for Repeated. SafeStream
+is optional and sits at the application edge. Thus the same Repeated layer
+can be used with or without ordered reliable delivery. The repetition budget
+defaults to the node's effective Adaptive latency target. The attempt limit
+includes the original send. Each node owns its own layer state.
+
+An empty `layers` list uses the existing `delivery` value. Saved versions 0
+and 1 load through this mapping. New stacks and repetition policies persist
+in Client storage version 2.
 
 An optional `adaptive` policy configures each adaptive node's loss/latency
 targets, rate bounds, feedback timings and queue/in-flight limits. These are
@@ -94,9 +104,7 @@ policies are rejected before constructing any replacement nodes, so a failed
 `ConfigureStreams()` retains the previous hierarchy. Builds excluding adaptive
 datagrams reject explicit adaptive policies as well as adaptive delivery.
 
-Policies survive Client save/load. Client storage version 1 includes the new
-field; version 0 identities and recursive stream definitions remain loadable
-and receive the default policy. Adaptive measures the peer clock offset and
+Version 0 stream definitions receive the default Adaptive policy. Adaptive measures the peer clock offset and
 its uncertainty on the active route. Both peers need SDK support for this
 exchange. The first payload can leave during calibration. A route change
 triggers a fresh measurement. Applications can read `peer_clock_estimate()`
