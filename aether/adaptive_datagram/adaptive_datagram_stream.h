@@ -44,6 +44,13 @@ struct DeliveryResult {
   DeliveryStatus status;
   std::size_t payload_bytes;
   Duration latency;
+  // Sender-side elapsed time from lower Write to the first selective ACK.
+  // Present only for a network receipt from the current carrier route.
+  struct AckTiming {
+    Duration round_trip;
+    std::uint64_t path_generation;
+  };
+  std::optional<AckTiming> ack_timing{};
 };
 struct StreamStatistics {
   std::uint64_t accepted{};
@@ -75,6 +82,7 @@ class AdaptiveDatagramStream final : public ByteIStream {
  public:
   using Clock = std::function<TimePoint()>;
   using DeliveryEvent = Event<void(adaptive_datagram::DeliveryResult const&)>;
+  using HandoffEvent = Event<void(std::uint64_t, TimePoint)>;
 
   AdaptiveDatagramStream(AeContext const& context,
                          adaptive_datagram::Config config, Clock clock = {});
@@ -95,6 +103,9 @@ class AdaptiveDatagramStream final : public ByteIStream {
   // Notify the controller of a carrier route switch that preserves LinkState.
   void OnPathChanged();
   DeliveryEvent const& delivery_event();
+  // Producer sequence (as returned by WriteTracked) and local handoff time.
+  HandoffEvent const& handoff_event();
+  std::uint64_t path_generation() const;
   adaptive_datagram::StreamStatistics statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;
   std::uint64_t rate_bytes_per_second() const;

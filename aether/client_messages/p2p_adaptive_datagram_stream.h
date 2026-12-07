@@ -54,6 +54,8 @@ class P2pAdaptiveDatagramStream final : public ByteIStream {
   void Restream() override;
 
   AdaptiveDatagramStream::DeliveryEvent const& delivery_event();
+  AdaptiveDatagramStream::HandoffEvent const& handoff_event();
+  std::uint64_t path_generation() const;
   adaptive_datagram::StreamStatistics statistics() const;
   std::array<TransportStatistics, kPeerRouteCount> transport_statistics() const;
   adaptive_datagram::RateControllerMetrics const& metrics() const;

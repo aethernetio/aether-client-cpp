@@ -74,6 +74,7 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
   bool tcp_endpoint() const { return tcp_endpoint_; }
   bool only_udp() const { return udp_endpoint_ && all_selected_udp_; }
   bool all_writable() const { return all_writable_; }
+  std::uint64_t route_generation() const { return route_generation_; }
 
  private:
   void UpdateServers() {
@@ -91,6 +92,7 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
 
   void UpdateStream() {
     std::vector<StreamInfo> infos;
+    selected_endpoints_.clear();
     udp_endpoint_ = false;
     tcp_endpoint_ = false;
     all_selected_udp_ = true;
@@ -108,6 +110,7 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
                                  endpoint->protocol == Protocol::kUdp;
             all_writable_ &= info.is_writable;
             if (endpoint && info.link_state == LinkState::kLinked) {
+              selected_endpoints_.push_back(*endpoint);
               udp_endpoint_ |= endpoint->protocol == Protocol::kUdp;
               tcp_endpoint_ |= endpoint->protocol == Protocol::kTcp;
             }
@@ -124,6 +127,15 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
         },
         request_policy_);
 
+    std::sort(selected_endpoints_.begin(), selected_endpoints_.end());
+    if (!std::equal(selected_endpoints_.begin(), selected_endpoints_.end(),
+                    previous_endpoints_.begin(), previous_endpoints_.end(),
+                    [](auto const& a, auto const& b) {
+                      return !(a < b) && !(b < a);
+                    })) {
+      ++route_generation_;
+      previous_endpoints_ = selected_endpoints_;
+    }
     if (infos.empty()) {
       stream_info_ = {};
       stream_update_event_.Emit();
@@ -187,6 +199,9 @@ class MessageSendStream final : public IStream<AeMessage, AeMessage> {
   bool tcp_endpoint_{};
   bool all_selected_udp_{};
   bool all_writable_{};
+  std::vector<Endpoint> selected_endpoints_;
+  std::vector<Endpoint> previous_endpoints_;
+  std::uint64_t route_generation_{};
   OutDataEvent out_data_event_;
   StreamUpdateEvent stream_update_event_;
 
@@ -786,6 +801,7 @@ P2pStream::SendPathTransportView P2pStream::InspectSendPathTransport() const {
     view.relay_udp_endpoint = message_send_stream_->udp_endpoint();
     view.relay_tcp_endpoint = message_send_stream_->tcp_endpoint();
     view.relay_for_payload = RelayUsable();
+    view.relay_route_generation = message_send_stream_->route_generation();
     if (transport_mode_ == TransportMode::kUdpOnly) {
       info.is_writable &= message_send_stream_->all_writable();
     }
@@ -796,6 +812,7 @@ P2pStream::SendPathTransportView P2pStream::InspectSendPathTransport() const {
   }
 #if AE_SUPPORT_P2P
   if (auto path = DirectPath(*client)) {
+    view.direct_session = path->session;
     view.direct_udp_endpoint = path->protocol == Protocol::kUdp;
     view.direct_tcp_endpoint = path->protocol == Protocol::kTcp;
     view.direct_confirmed = handover_ && handover_->Confirmed(path->session);
