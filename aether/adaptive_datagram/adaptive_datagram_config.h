@@ -58,10 +58,8 @@ struct Config {
   std::uint64_t peer_session_id{0};
   std::uint32_t stream_id{1};
 
-  // Add this to a peer timestamp to express it on the local clock. The caller
-  // must provide a known clock offset (and refresh it after clock changes).
-  // An RTT/2 assumption is not clock synchronization and cannot prove that a
-  // one-way deadline was met.
+  // Optional manual calibration. Add this to a peer timestamp to express it
+  // on the local clock. A nonzero offset or uncertainty overrides auto sync.
   std::int64_t peer_clock_offset_us{0};
 
   // When set, target this nearest-rank percentile (1..100) of the recent
@@ -74,6 +72,14 @@ struct Config {
   bool control_latency{true};
   bool react_to_ack_gaps{true};
   std::optional<std::uint32_t> max_loss_basis_points{};
+
+  // Absolute error bound of peer_clock_offset_us. A receive timestamp is
+  // eligible for delivery if its possible age overlaps the packet lifetime.
+  // Zero preserves exact-clock deadline checks. This does not extend local
+  // queue lifetimes, RTT or the sender's feedback timeout.
+  Duration peer_clock_uncertainty{0};
+  // Disable to explicitly use a manual zero offset with zero uncertainty.
+  bool auto_clock_sync{true};
 
   [[nodiscard]] std::uint32_t LossLimitBasisPoints() const {
     return max_loss_basis_points.value_or(max_loss_per_mille * 10U);

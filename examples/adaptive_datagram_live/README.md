@@ -20,7 +20,6 @@ policy.loss_window = std::chrono::seconds{1};  // W
 policy.latency_target = std::chrono::milliseconds{100};  // D
 policy.session_id = local_session;     // nonzero, unique for this instance
 policy.peer_session_id = peer_session; // pin the negotiated peer session
-policy.peer_clock_offset_us = known_offset;
 ae::P2pAdaptiveDatagramStream stream{
     context, client, peer_uid,
     client->message_stream_manager().CreatePort(peer_uid), policy};
@@ -88,8 +87,8 @@ must be read alongside delay percentiles. Final goodput counts the cohort
 offered during measurement, including its arrivals during draining, divided by
 measurement duration. Network startup delays are bounded using a steady clock.
 
-For separate processes or devices, provide a known and maintained peer clock
-offset. RTT/2 does not establish a one-way deadline. This example does not
-implement a clock synchronization or session negotiation service.
+On separate devices, Adaptive measures the peer clock offset and its uncertainty
+over the selected carrier. The application can use the same configuration as
+the example above. Each peer needs an SDK that supports the clock exchange.
 
 Integrated into main with the SDK's current transport and dependency pins.

@@ -77,12 +77,14 @@ datagrams reject explicit adaptive policies as well as adaptive delivery.
 
 Policies survive Client save/load. Client storage version 1 includes the new
 field; version 0 identities and recursive stream definitions remain loadable
-and receive the default policy. Live controller measurements, sessions and peer
-clock offsets are not persisted in `StreamAdaptivePolicy`. The hierarchy uses
-the default runtime session/clock settings; applications requiring a nonzero
-peer clock offset still construct `P2pAdaptiveDatagramStream` directly. Both
-endpoints must agree on logical stream IDs and delivery protocol; sending
-targets may differ between directions.
+and receive the default policy. Adaptive measures the peer clock offset and
+its uncertainty on the active route. Both peers need SDK support for this
+exchange. The first payload can leave during calibration. A route change
+triggers a fresh measurement. Applications can read `peer_clock_estimate()`
+for the local-minus-peer offset, error bound and time of measurement.
+These measurements and live controller state last for the session. Both
+endpoints must agree on logical stream IDs and delivery protocol. Each
+direction can use its own sending targets.
 
 Native peer sessions require IPv4 UDP and a configured Sodium or Hydrogen
 crypto profile on Windows, Linux (including Android), or macOS. Direct TCP

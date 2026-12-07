@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <vector>
 #include "aether/adaptive_datagram/adaptive_datagram_stream.h"
+#include "aether/adaptive_datagram/repeat_datagram_stream.h"
 #include "aether/client_messages/p2p_safe_message_stream.h"
 #include "aether/safe_stream/details/safe_stream_api.h"
 #include "aether/stream_api/api_call_adapter.h"
@@ -360,6 +361,63 @@ void AdaptiveTransportRetransmitsAndPreservesFraming(bool large_window) {
                              expected[i].size());
   }
 }
+void RepetitionDelivery(bool short_outage, bool drop_feedback = false) {
+  TestContext context;
+  EmulatedDatagramNetwork network{12345};
+  auto const start = Now();
+  network.AdvanceTo(start);
+  EmulatedDatagramProfile profile;
+  profile.delay = 1ms;
+  profile.blackhole = short_outage;
+  network.SetProfile(0, profile);
+  auto reply = profile;
+  reply.blackhole = drop_feedback;
+  network.SetProfile(1, reply);
+  using Transport = UdpTransport<EmulatedDatagramSocket, 16>;
+  Transport tx_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 0}};
+  Transport rx_udp{context, AddressPort{}, EmulatedDatagramSocket{network, 1}};
+  adaptive_datagram::Config tx_config;
+  // Both Adaptive peers run on network.now(). Only repetition traffic may
+  // enter the black hole when counting exactly two lost copies below.
+  tx_config.auto_clock_sync = false;
+  tx_config.session_id = 11;
+  tx_config.peer_session_id = 12;
+  auto rx_config = tx_config;
+  std::swap(rx_config.session_id, rx_config.peer_session_id);
+  auto clock = [&network] { return network.now(); };
+  auto tx_adaptive = std::make_shared<AdaptiveDatagramStream>(context, tx_config, clock);
+  auto rx_adaptive = std::make_shared<AdaptiveDatagramStream>(context, rx_config, clock);
+  tx_adaptive->LinkOut(tx_udp);
+  rx_adaptive->LinkOut(rx_udp);
+  RepeatDatagramStream tx{context, tx_adaptive, {42ms, 3}, clock};
+  RepeatDatagramStream rx{context, rx_adaptive, {42ms, 3}, clock};
+  std::vector<DataBuffer> deliveries;
+  Subscription receive = rx.out_data_event().Subscribe(
+      [&](DataBuffer const& data) { deliveries.push_back(data); });
+  tx.Write(DataBuffer{3, 7, 11});
+  for (unsigned i = 0; i < 100; ++i) {
+    if (i == 18 && short_outage) {
+      profile.blackhole = false;
+      network.SetProfile(0, profile);
+    }
+    network.AdvanceTo(start + std::chrono::milliseconds{i});
+    context.Update(network.now());
+  }
+  TEST_ASSERT_EQUAL(1, deliveries.size());
+  TEST_ASSERT_TRUE((deliveries[0] == DataBuffer{3, 7, 11}));
+  TEST_ASSERT_EQUAL(short_outage || drop_feedback ? 3 : 1,
+                    tx_adaptive->statistics().sent);
+  if (short_outage) {
+    TEST_ASSERT_EQUAL(2, network.stats(0).dropped_blackhole);
+  }
+}
+
+void test_RepetitionRepairsAShortOutage() { RepetitionDelivery(true); }
+void test_RepetitionCancelsCopiesOnDelivery() { RepetitionDelivery(false); }
+void test_RepetitionDeliversMultipleCopiesOnce() {
+  RepetitionDelivery(false, true);
+}
+
 void test_AdaptiveTransportRetransmitsAndPreservesFraming() {
   AdaptiveTransportRetransmitsAndPreservesFraming(false);
 }
@@ -384,6 +442,9 @@ int test_p2p_restart_framing() {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM && defined(SYSTEM_SOCKET_UDP_TRANSPORT_ENABLED)
   RUN_TEST(ae::test_p2p_restart_framing::
                test_AdaptiveTransportRetransmitsAndPreservesFraming);
+  RUN_TEST(ae::test_p2p_restart_framing::test_RepetitionRepairsAShortOutage);
+  RUN_TEST(ae::test_p2p_restart_framing::test_RepetitionCancelsCopiesOnDelivery);
+  RUN_TEST(ae::test_p2p_restart_framing::test_RepetitionDeliversMultipleCopiesOnce);
   RUN_TEST(ae::test_p2p_restart_framing::
                test_LargeWindowTransfersThreeHundredKilobytes);
 #endif

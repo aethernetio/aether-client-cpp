@@ -535,6 +535,33 @@ void test_ZeroLossTargetAndExactFractionComparison() {
   TEST_ASSERT_TRUE(fractional_controller.rate_bytes_per_second() == 51200);
 }
 
+void test_SevereSustainedFinalLossReducesFasterThanIsolatedSpike() {
+  Config config;
+  config.control_latency = false;
+  config.max_loss_per_mille = 200;
+  config.initial_rate_bytes_per_second = 6000000;
+  config.max_rate_bytes_per_second = 6000000;
+  RateController sustained{config, At(0)};
+  RateController spike{config, At(0)};
+  bool saw_larger_step = false;
+  for (unsigned second = 0; second < 9; ++second) {
+    auto const before = sustained.rate_bytes_per_second();
+    auto const before_spike = spike.rate_bytes_per_second();
+    RecordBatch(sustained, second * 1000 + 100, 30, 70);
+    // One severe bin in isolation, surrounded by mild above-target loss.
+    if (second == 2) {
+      RecordBatch(spike, second * 1000 + 100, 30, 70);
+    } else {
+      RecordBatch(spike, second * 1000 + 100, 75, 25);
+    }
+    auto const after = sustained.rate_bytes_per_second();
+    saw_larger_step |= after * 100 < before * 90;
+    TEST_ASSERT_TRUE(after * 100 >= before * 85);
+    TEST_ASSERT_TRUE(spike.rate_bytes_per_second() * 1000 >= before_spike * 955);
+  }
+  TEST_ASSERT_TRUE(saw_larger_step);
+}
+
 void test_LossOnlyUsesAnExactBasisPointTarget() {
   Config config;
   config.control_latency = false;
@@ -727,6 +754,7 @@ void test_TimeAndByteCounterOverflowEdges() {
 
 int test_rate_controller() {
   UNITY_BEGIN();
+  RUN_TEST(ae::test_rate_controller::test_SevereSustainedFinalLossReducesFasterThanIsolatedSpike);
   RUN_TEST(ae::test_rate_controller::test_LossOnlyUsesAnExactBasisPointTarget);
   RUN_TEST(ae::test_rate_controller::test_AckGapStopsProbingBeforeItIsFinalLoss);
   RUN_TEST(ae::test_rate_controller::test_FailingLossProbeReturnsToValidatedRate);

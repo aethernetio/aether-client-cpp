@@ -14,6 +14,7 @@
 #  include "aether-objects/domain_storage/ram_domain_storage.h"
 #  include "aether-objects/obj/domain.h"
 #  include "aether/adapter_registry.h"
+#  include "aether/adaptive_datagram/versioned_unordered_stream.h"
 #  include "aether/ae_actions/ping.h"
 #  include "aether/aether.h"
 #  include "aether/api_protocol/details/packet_reader.h"
@@ -38,8 +39,8 @@
 #  include "aether/peer/peer_write_action.h"
 #  include "aether/peer/rendezvous_broker.h"
 #  include "aether/peer/rendezvous_client.h"
-#  include "tests/test-peer/peer_fixture.h"
 #  include "aether/streams/stream_hierarchy.h"
+#  include "tests/test-peer/peer_fixture.h"
 #  ifdef _WIN32
 #    include <winsock2.h>
 #  else
@@ -926,6 +927,60 @@ class HandoverRelayKey final : public ISyncKeyProvider {
   Key key_;
   CryptoNonce nonce_{};
 };
+
+#  if AE_SUPPORT_ADAPTIVE_DATAGRAM
+void test_VersionedUpdatesOverAuthenticatedLoopbackUdp() {
+  ClientFixture fixture;
+  auto app = RandomPeerToken();
+  auto left = fixture.Add(fixture.ca.Issue(), "versions-a", app);
+  auto right = fixture.Add(fixture.ca.Issue(), "versions-b", app);
+  AeContext context{*fixture.aether};
+  auto make_carrier = [&](auto& from, auto& to, std::uint64_t session) {
+    adaptive_datagram::Config config;
+    config.session_id = session;
+    config.latency_target = 2s;
+    return std::make_shared<P2pAdaptiveDatagramStream>(
+        context, from.Load(), to->uid(),
+        from->message_stream_manager().CreatePort(to->uid(), 76), config,
+        RequestPolicy::MainServer{},
+        StreamRoutePolicy{false, true, false, true, false});
+  };
+  auto a = make_carrier(left, right, 1);
+  auto b = make_carrier(right, left, 2);
+  VersionedUnorderedStream sender{context, a}, receiver{context, b};
+  DataBuffer const expected(4097, 0x5a);
+  unsigned received{}, confirmed{};
+  Subscription delivery = receiver.received_event().Subscribe(
+      [&](auto key, auto version, auto const& value) {
+        if (key == 27 && version == 4 && value == expected) {
+          ++received;
+        }
+      });
+  Subscription receipt =
+      sender.acknowledged_event().Subscribe([&](auto key, auto version) {
+        if (key == 27 && version == 4) {
+          ++confirmed;
+        }
+      });
+  TEST_ASSERT_TRUE(sender.Write(27, 4, DataBuffer{expected}) ==
+                   VersionedUnorderedStream::WriteResult::kAccepted);
+  left->peer_transport()->Connect(
+      {right->uid(), LoopbackEndpoint(*right->peer_transport())});
+  auto const deadline = std::chrono::steady_clock::now() + 4s;
+  while (!confirmed && std::chrono::steady_clock::now() < deadline) {
+    fixture.Update();
+    std::this_thread::sleep_for(1ms);
+  }
+  for (auto const& carrier : {a, b}) {
+    auto const path = carrier->InspectSendPathTransport();
+    TEST_ASSERT_TRUE(path.direct_udp_endpoint && !path.relay_for_payload &&
+                     !path.linked_tcp_endpoint);
+  }
+  TEST_ASSERT_EQUAL_UINT(1, received);
+  TEST_ASSERT_EQUAL_UINT(1, confirmed);
+  TEST_ASSERT_TRUE(a->statistics().sent > 1);
+}
+#  endif
 
 void test_RelayFirstHandoverContinuesWhileRelayWriteIsPending() {
   ClientFixture fixture;
@@ -2456,6 +2511,9 @@ int main() {
   RUN_TEST(test_HandoverRequiresDistinctDeliveriesFromTheCurrentSession);
   RUN_TEST(test_DirectPayloadLimitMatchesAuthenticatedRecord);
   RUN_TEST(test_RelayFirstHandoverContinuesWhileRelayWriteIsPending);
+#  if AE_SUPPORT_ADAPTIVE_DATAGRAM
+  RUN_TEST(test_VersionedUpdatesOverAuthenticatedLoopbackUdp);
+#  endif
   RUN_TEST(test_MalformedPacketsAreRejected);
   RUN_TEST(test_RealUdpDirectConnectionOffline);
   RUN_TEST(test_StandardRendezvousUsesRegisteredUdpSockets);

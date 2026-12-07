@@ -51,12 +51,32 @@ struct Feedback : FeedbackTiming {
              AE_REF_BASE(FeedbackTiming), AE_MMBR(statuses))
 };
 
+// Both sides probe independently so a receive-only application also learns
+// its peer's clock. Echo the origin stamp and token to bind a reply to the
+// originating session and to an outstanding probe on the current route.
+struct ClockProbe {
+  std::uint64_t session{};
+  std::uint32_t stream{};
+  std::uint64_t token{};
+  std::uint64_t sent_at_us{};
+  AE_REFLECT(AE_MMBRS(session, stream, token, sent_at_us))
+};
+struct ClockReply {
+  ClockProbe probe;
+  std::uint64_t responder_session{};
+  std::uint64_t received_at_us{};
+  std::uint64_t replied_at_us{};
+  AE_REFLECT(AE_MMBRS(probe, responder_session, received_at_us, replied_at_us))
+};
+
 class IAdaptiveDatagramApi : public DeclareApi<IAdaptiveDatagramApi> {
  public:
   virtual ~IAdaptiveDatagramApi() = default;
   virtual void Data(Datagram datagram) = 0;
   virtual void Report(Feedback feedback) = 0;
-  API_LIST(METHOD(3, Data), METHOD(4, Report))
+  virtual void Probe(ClockProbe) {}
+  virtual void Reply(ClockReply) {}
+  API_LIST(METHOD(3, Data), METHOD(4, Report), METHOD(6, Probe), METHOD(7, Reply))
 };
 }  // namespace ae::adaptive_datagram
 #endif  // AETHER_ADAPTIVE_DATAGRAM_ADAPTIVE_DATAGRAM_PROTOCOL_H_

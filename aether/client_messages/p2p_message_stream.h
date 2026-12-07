@@ -99,6 +99,8 @@ class P2pStream final : public ByteIStream {
     // These relay channels may remain linked as warm backups after cutover.
     bool relay_udp_endpoint{false};
     bool relay_tcp_endpoint{false};
+    Uid direct_session{};
+    std::uint64_t relay_route_generation{};
   };
   SendPathTransportView InspectSendPathTransport() const;
   std::array<TransportStatistics, kPeerRouteCount> statistics() const;
