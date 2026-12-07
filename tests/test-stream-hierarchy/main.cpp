@@ -260,6 +260,16 @@ void test_InvalidDefinitionsPreserveExistingHierarchy() {
   invalid.delivery = static_cast<StreamDelivery>(255);
   rejects({invalid});
   invalid = original;
+  invalid.layers = {StreamLayer::kP2p, StreamLayer::kRepeated};
+  rejects({invalid});
+  invalid.layers = {StreamLayer::kP2p, StreamLayer::kSafe, StreamLayer::kAdaptive};
+  rejects({invalid});
+  invalid.layers = {StreamLayer::kP2p, StreamLayer::kAdaptive, StreamLayer::kAdaptive};
+  rejects({invalid});
+  invalid.layers = {StreamLayer::kP2p, StreamLayer::kAdaptive, StreamLayer::kRepeated};
+  invalid.repetition = StreamRepeatPolicy{std::nullopt, 0};
+  rejects({invalid});
+  invalid = original;
   invalid.routing = StreamRoutePolicy{false, false, false, false, false};
   rejects({invalid});
   invalid = original;
@@ -586,7 +596,8 @@ void test_MixedDefinitionsPersistAndRestore() {
   policy.min_samples = 9;
   root.adaptive = policy;
   child.id = 42;
-  child.delivery = StreamDelivery::kAdaptiveDatagram;
+  child.layers = {StreamLayer::kP2p, StreamLayer::kAdaptive, StreamLayer::kRepeated};
+  child.repetition = StreamRepeatPolicy{std::chrono::milliseconds{180}, 2};
   child.sending = StreamSendPolicy{SendPriority::kRealtime, 900};
   root.children.push_back(child);
 #  endif
@@ -611,8 +622,11 @@ void test_MixedDefinitionsPersistAndRestore() {
                    SendPriority::kInteractive);
   TEST_ASSERT_FALSE(tree.Find(41)->routing_policy().cloud);
 #  if AE_SUPPORT_ADAPTIVE_DATAGRAM
-  TEST_ASSERT_TRUE(tree.Find(42)->definition().delivery ==
-                   StreamDelivery::kAdaptiveDatagram);
+  TEST_ASSERT_TRUE(tree.Find(42)->layers() == child.layers);
+  auto const& repetition = tree.Find(42)->definition().repetition;
+  TEST_ASSERT_TRUE(repetition.has_value());
+  TEST_ASSERT_EQUAL_UINT(2, repetition->max_attempts);
+  TEST_ASSERT_TRUE(repetition->latency_target == child.repetition->latency_target);
   TEST_ASSERT_TRUE(tree.Find(42)->sending_policy().priority ==
                    SendPriority::kRealtime);
   TEST_ASSERT_TRUE(tree.Find(40)->definition().adaptive == root.adaptive);
@@ -803,9 +817,11 @@ void test_ReliableAdaptiveAndRepeatedChildrenDeliverInOrderWithLoss() {
   root.adaptive = StreamAdaptivePolicy{};
   root.adaptive->latency_target = std::chrono::milliseconds{200};
   auto adaptive = Definition(91);
-  adaptive.delivery = StreamDelivery::kReliableOverAdaptive;
+  adaptive.layers = {StreamLayer::kP2p, StreamLayer::kAdaptive, StreamLayer::kSafe};
   auto repeated = Definition(92);
-  repeated.delivery = StreamDelivery::kReliableOverRepeated;
+  repeated.layers = {StreamLayer::kP2p, StreamLayer::kAdaptive,
+                     StreamLayer::kRepeated, StreamLayer::kSafe};
+  repeated.repetition = StreamRepeatPolicy{std::chrono::milliseconds{160}, 2};
   root.children = {adaptive, repeated};
   a->ConfigureStreams({root});
   root.destination = a->uid();
@@ -870,9 +886,9 @@ void test_DisabledAdaptivePolicyCannotBeConfigured() {
 }
 #  endif
 
-stream_definition_internal::Version0 LegacyDefinition(
-    StreamDefinition const& definition) {
-  auto legacy = stream_definition_internal::Version0{};
+template <typename Definition>
+Definition LegacyDefinition(StreamDefinition const& definition) {
+  Definition legacy;
   legacy.id = definition.id;
   legacy.name = definition.name;
   legacy.destination = definition.destination;
@@ -882,19 +898,23 @@ stream_definition_internal::Version0 LegacyDefinition(
   legacy.sending = definition.sending;
   legacy.storage = definition.storage;
   for (auto const& child : definition.children) {
-    legacy.children.push_back(LegacyDefinition(child));
+    legacy.children.push_back(LegacyDefinition<Definition>(child));
+  }
+  if constexpr (std::is_same_v<Definition, stream_definition_internal::Version1>) {
+    legacy.adaptive = definition.adaptive;
   }
   return legacy;
 }
 
+template <typename Definition>
 struct LegacyClientWriter : SaveVisitor {
   explicit LegacyClientWriter(seri::BinaryArchive<DomainBuffer>& archive)
       : SaveVisitor{archive} {}
   using SaveVisitor::operator();
   void operator()(std::vector<StreamDefinition> const& definitions) {
-    std::vector<stream_definition_internal::Version0> legacy;
+    std::vector<Definition> legacy;
     for (auto const& definition : definitions) {
-      legacy.push_back(LegacyDefinition(definition));
+      legacy.push_back(LegacyDefinition<Definition>(definition));
     }
     if (res) {
       res = bin_archive.Save(legacy);
@@ -902,7 +922,8 @@ struct LegacyClientWriter : SaveVisitor {
   }
 };
 
-void test_ClientVersion0LoadsIdentityAndHierarchyWithDefaultAdaptation() {
+template <unsigned V>
+void CheckLegacyClientMigration() {
   Fixture fixture;
   auto client = fixture.Add("version-zero");
   auto root = Definition(70, RandomPeerToken());
@@ -911,26 +932,37 @@ void test_ClientVersion0LoadsIdentityAndHierarchyWithDefaultAdaptation() {
   root.sending = StreamSendPolicy{SendPriority::kBackground, 800};
   auto child = Definition(71);
   child.delivery = StreamDelivery::kReliable;
+  if constexpr (V == 1) {
+    root.adaptive = StreamAdaptivePolicy{};
+    root.adaptive->max_loss_per_mille = 123;
+#if AE_SUPPORT_ADAPTIVE_DATAGRAM
+    child.delivery = StreamDelivery::kReliableOverRepeated;
+#endif
+  }
+#if !AE_SUPPORT_ADAPTIVE_DATAGRAM
+  root.adaptive.reset();
+#endif
   root.children = {child};
   client->ConfigureStreams({root});
   client.Save();
   fixture.aether.Save();
   {
-    // Write the previous Client binary schema into version 0 storage, including
-    // its recursive nine-field stream definitions. Remove version 1 so loading
-    // must take the production version-0 fallback path.
+    // Write the old schema and remove the current record to exercise Load.
+    using Legacy = std::conditional_t<V == 0, stream_definition_internal::Version0,
+                                       stream_definition_internal::Version1>;
     DomainGraph graph{&fixture.domain};
     graph.cycle_detector.Add(Client::kClassId, client.id());
-    auto writer = fixture.storage.Store({client.id(), Client::kClassId, 0});
+    auto writer = fixture.storage.Store({client.id(), Client::kClassId, V});
     auto archive = seri::BinaryArchive{DomainBuffer{
         .id = client.id(), .domain_graph = &graph, .writer = writer.get()}};
-    LegacyClientWriter legacy{archive};
+    LegacyClientWriter<Legacy> legacy{archive};
     auto visitor = VersionNodeVisitor{legacy};
-    client->Save(Version<1>{}, visitor);
+    client->Save(Client::CurrentVersion{}, visitor);
     TEST_ASSERT_TRUE(static_cast<bool>(legacy.res));
     TEST_ASSERT_TRUE(static_cast<bool>(writer->Commit()));
   }
-  fixture.storage.state.at(client.id())->at(Client::kClassId).erase(1);
+  auto& versions = fixture.storage.state.at(client.id())->at(Client::kClassId);
+  TEST_ASSERT_EQUAL_UINT(1, versions.erase(Client::kVersion));
   auto env = std::make_unique<AeEnv>();
   Domain restarted{fixture.storage, env.get()};
   auto aether =
@@ -954,13 +986,22 @@ void test_ClientVersion0LoadsIdentityAndHierarchyWithDefaultAdaptation() {
                    root.service);
   TEST_ASSERT_TRUE(restored->streams().Find(71)->sending_policy().priority ==
                    SendPriority::kBackground);
-  TEST_ASSERT_TRUE(restored->streams().Find(71)->adaptive_policy() ==
-                   StreamAdaptivePolicy{});
-  TEST_ASSERT_FALSE(
-      restored->streams().Find(70)->definition().adaptive.has_value());
+  auto const* restored_child = restored->streams().Find(71);
+  TEST_ASSERT_TRUE(restored_child->adaptive_policy() ==
+                   root.adaptive.value_or(StreamAdaptivePolicy{}));
+  TEST_ASSERT_TRUE(restored->streams().Find(70)->definition().adaptive == root.adaptive);
+  TEST_ASSERT_TRUE(restored_child->layers() == client->streams().Find(71)->layers());
   restored_ref.Save();
   TEST_ASSERT_TRUE(
-      fixture.storage.state.at(client.id())->at(Client::kClassId).contains(1));
+      fixture.storage.state.at(client.id())->at(Client::kClassId).contains(Client::kVersion));
+}
+
+void test_ClientVersion0LoadsIdentityAndHierarchyWithDefaultAdaptation() {
+  CheckLegacyClientMigration<0>();
+}
+
+void test_ClientVersion1LoadsAdaptivePolicyAndLegacyDelivery() {
+  CheckLegacyClientMigration<1>();
 }
 
 }  // namespace ae::test_stream_hierarchy
@@ -994,6 +1035,7 @@ int main() {
   RUN_TEST(test_DisabledAdaptivePolicyCannotBeConfigured);
 #  endif
   RUN_TEST(test_ClientVersion0LoadsIdentityAndHierarchyWithDefaultAdaptation);
+  RUN_TEST(test_ClientVersion1LoadsAdaptivePolicyAndLegacyDelivery);
 #endif
   return UNITY_END();
 }

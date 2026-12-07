@@ -11,10 +11,43 @@
 #include "aether/client_messages/p2p_safe_message_stream.h"
 namespace ae {
 namespace stream_hierarchy_internal {
-bool UsesAdaptive(StreamDelivery delivery) {
-  return delivery == StreamDelivery::kAdaptiveDatagram ||
-         delivery == StreamDelivery::kReliableOverAdaptive ||
-         delivery == StreamDelivery::kReliableOverRepeated;
+std::vector<StreamLayer> ResolveLayers(StreamDefinition const& node) {
+  using L = StreamLayer;
+  if (!node.layers.empty()) {
+    return node.layers;
+  }
+  switch (node.delivery) {
+    case StreamDelivery::kMessages:
+      return {L::kP2p};
+    case StreamDelivery::kReliable:
+      return {L::kP2p, L::kSafe};
+    case StreamDelivery::kAdaptiveDatagram:
+      return {L::kP2p, L::kAdaptive};
+    case StreamDelivery::kReliableOverAdaptive:
+      return {L::kP2p, L::kAdaptive, L::kSafe};
+    case StreamDelivery::kReliableOverRepeated:
+      return {L::kP2p, L::kAdaptive, L::kRepeated, L::kSafe};
+  }
+  throw std::invalid_argument("Unknown stream delivery mode");
+}
+
+bool HasLayer(std::vector<StreamLayer> const& layers, StreamLayer layer) {
+  return std::find(layers.begin(), layers.end(), layer) != layers.end();
+}
+
+bool CanStack(StreamLayer lower, StreamLayer upper) {
+  using L = StreamLayer;
+  switch (upper) {
+    case L::kP2p:
+      return false;
+    case L::kAdaptive:
+      return lower == L::kP2p;
+    case L::kRepeated:
+      return lower == L::kAdaptive;
+    case L::kSafe:
+      return lower == L::kP2p || lower == L::kAdaptive || lower == L::kRepeated;
+  }
+  return false;
 }
 
 void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
@@ -28,9 +61,25 @@ void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
         ids.size() > 64 || node.delivery > StreamDelivery::kReliableOverRepeated) {
       throw std::invalid_argument("Invalid or duplicate stream definition");
     }
+    auto const layers = ResolveLayers(node);
+    auto const repeated = HasLayer(layers, StreamLayer::kRepeated);
+    if (layers.front() != StreamLayer::kP2p ||
+        std::adjacent_find(layers.begin(), layers.end(), [](auto lower, auto upper) {
+          return !CanStack(lower, upper);
+        }) != layers.end() ||
+        (node.repetition && !repeated)) {
+      throw std::invalid_argument("Invalid stream layer stack");
+    }
 #if !AE_SUPPORT_ADAPTIVE_DATAGRAM
-    if (UsesAdaptive(node.delivery) || node.adaptive) {
+    if (HasLayer(layers, StreamLayer::kAdaptive) || node.adaptive) {
       throw std::invalid_argument("Adaptive datagram support is disabled");
+    }
+#else
+    if (node.repetition &&
+        (node.repetition->max_attempts == 0 ||
+         node.repetition->max_attempts > RepeatDatagramConfig::kMaxAttempts ||
+         node.repetition->latency_target == Duration::zero())) {
+      throw std::invalid_argument("Invalid stream repetition policy");
     }
 #endif
     if (node.adaptive && !node.adaptive->ToConfig().Validate()) {
@@ -65,7 +114,8 @@ HierarchicalStream::HierarchicalStream(
     AeContext context, Ptr<Client> const& client, StreamDefinition definition,
     Uid destination, StreamRoutePolicy inherited, PeerService inherited_service,
     StreamSendPolicy inherited_sending, StreamAdaptivePolicy inherited_adaptive)
-    : definition_{std::move(definition)} {
+    : definition_{std::move(definition)},
+      layers_{stream_hierarchy_internal::ResolveLayers(definition_)} {
   if (!definition_.destination.empty()) {
     destination = definition_.destination;
   }
@@ -81,27 +131,30 @@ HierarchicalStream::HierarchicalStream(
   auto handle = client->message_stream_manager().CreatePort(
       destination, definition_.id, definition_.service);
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
-  if (stream_hierarchy_internal::UsesAdaptive(definition_.delivery)) {
+  if (stream_hierarchy_internal::HasLayer(layers_, StreamLayer::kAdaptive)) {
     auto config = adaptive_.ToConfig();
     auto transport = std::make_shared<P2pAdaptiveDatagramStream>(
         context, client, destination, std::move(handle), config,
         RequestPolicy::MainServer{}, policy, sending);
     transport_ = transport;
-    stream_ = transport_.get();
-    if (definition_.delivery != StreamDelivery::kAdaptiveDatagram) {
+    std::shared_ptr<ByteIStream> carrier = transport;
+    if (stream_hierarchy_internal::HasLayer(layers_, StreamLayer::kRepeated)) {
+      auto const repetition = definition_.repetition.value_or(StreamRepeatPolicy{});
+      carrier = std::make_shared<RepeatDatagramStream>(
+          context, std::move(transport),
+          RepeatDatagramConfig{
+              repetition.latency_target.value_or(config.latency_target),
+              repetition.max_attempts});
+    }
+    if (layers_.back() == StreamLayer::kSafe) {
       auto safe_config = SafeStreamConfig::ForAdaptiveTransport(
           config.latency_target, config.max_rate_bytes_per_second,
           std::max<std::size_t>(16 * 1024, config.max_datagram_size));
-      std::shared_ptr<ByteIStream> carrier = transport;
-      if (definition_.delivery == StreamDelivery::kReliableOverRepeated) {
-        carrier = std::make_shared<RepeatDatagramStream>(
-            context, std::move(transport),
-            RepeatDatagramConfig{.latency_target = config.latency_target});
-      }
-      delivery_ = std::make_unique<P2pSafeStream>(
+      carrier = std::make_shared<P2pSafeStream>(
           context, safe_config, std::move(carrier));
-      stream_ = delivery_.get();
     }
+    delivery_ = std::move(carrier);
+    stream_ = delivery_.get();
   }
 #endif
   if (!stream_) {
@@ -110,14 +163,14 @@ HierarchicalStream::HierarchicalStream(
         RequestPolicy::MainServer{}, policy, sending);
     stream_ = transport_.get();
   }
-  if (definition_.delivery == StreamDelivery::kReliable) {
+  if (layers_.size() == 2 && layers_.back() == StreamLayer::kSafe) {
     SafeStreamConfig config{AE_SAFE_STREAM_CAPACITY / 2 - 1,
                             AE_SAFE_STREAM_CAPACITY - 8,
                             10,
                             std::chrono::seconds{2},
                             std::chrono::milliseconds{5},
                             std::chrono::milliseconds{500}};
-    delivery_ = std::make_unique<P2pSafeStream>(context, config, transport_);
+    delivery_ = std::make_shared<P2pSafeStream>(context, config, transport_);
     stream_ = delivery_.get();
   }
   for (auto const& child : definition_.children) {
@@ -144,7 +197,7 @@ void HierarchicalStream::Restream() { stream_->Restream(); }
 std::array<TransportStatistics, kPeerRouteCount>
 HierarchicalStream::statistics() const {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
-  if (stream_hierarchy_internal::UsesAdaptive(definition_.delivery)) {
+  if (stream_hierarchy_internal::HasLayer(layers_, StreamLayer::kAdaptive)) {
     return static_cast<P2pAdaptiveDatagramStream*>(transport_.get())
         ->transport_statistics();
   }

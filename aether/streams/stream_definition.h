@@ -16,6 +16,18 @@ enum class StreamDelivery : std::uint8_t {
   kReliableOverAdaptive,
   kReliableOverRepeated
 };
+enum class StreamLayer : std::uint8_t {
+  kP2p = 0,
+  kAdaptive = 1,
+  kRepeated = 2,
+  kSafe = 3
+};
+
+struct StreamRepeatPolicy {
+  AE_REFLECT_MEMBERS(latency_target, max_attempts)
+  std::optional<Duration> latency_target;
+  std::uint8_t max_attempts{3};
+};
 struct StreamRoutePolicy {
   AE_REFLECT_MEMBERS(lan, direct_ip, cloud, keep_backup_channels, hole_punching)
   bool lan{AE_SUPPORT_LAN != 0};
@@ -34,7 +46,7 @@ struct OfflineStorageSettings {
 };
 struct StreamDefinition {
   AE_REFLECT_MEMBERS(id, name, destination, service, delivery, routing, sending,
-                     storage, children, adaptive)
+                     storage, children, adaptive, layers, repetition)
   std::uint32_t id{};
   std::string name;
   Uid destination{};
@@ -47,6 +59,9 @@ struct StreamDefinition {
   // Omitted policies inherit from the parent; an explicit policy replaces the
   // entire inherited policy. Applies to adaptive descendants of any node.
   std::optional<StreamAdaptivePolicy> adaptive;
+  // Ordered from network to application. Empty uses the legacy delivery mode.
+  std::vector<StreamLayer> layers;
+  std::optional<StreamRepeatPolicy> repetition;
 };
 }  // namespace ae
 #endif

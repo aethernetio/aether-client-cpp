@@ -17,7 +17,7 @@ namespace ae {
 namespace {
 constexpr std::size_t kHeaderSize = 8;
 constexpr std::size_t kReceiveWindow = 256;
-constexpr unsigned kMaxAttempts = 8;
+constexpr auto kMaxAttempts = RepeatDatagramConfig::kMaxAttempts;
 constexpr std::size_t kMaxPending = 32;
 constexpr auto kMinSpacing = Duration{1ms};
 constexpr auto kScheduleMargin = Duration{2ms};
