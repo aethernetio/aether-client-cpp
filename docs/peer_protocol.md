@@ -46,7 +46,26 @@ service from their parent, but have independent logical IDs, delivery state and
 traffic counters. The parent itself can carry data. IDs must be nonzero and unique
 within a client's hierarchy; a hierarchy has at most 64 nodes and depth 16.
 Explicit routing replaces the entire inherited routing policy. Reliability is
-selected per node using `kMessages`, `kReliable` or `kAdaptiveDatagram`.
+selected per node. Use `kReliableOverAdaptive` for SafeStream over Adaptive
+UDP and `kReliableOverRepeated` to place `RepeatDatagramStream` between them.
+Both peers configure the same delivery mode for an ID. Each node has its own
+SafeStream ordering and retries. The repeated layer schedules up to three
+transmissions per datagram within the adaptive policy's latency target.
+SafeStream repairs any remaining gaps and can deliver beyond that target.
+
+```cpp
+ae::StreamDefinition commands;
+commands.id = 13;
+commands.delivery = ae::StreamDelivery::kReliableOverAdaptive;
+commands.adaptive = ae::StreamAdaptivePolicy{};
+commands.adaptive->latency_target = std::chrono::milliseconds{200};
+auto urgent = commands;
+urgent.id = 14;
+urgent.delivery = ae::StreamDelivery::kReliableOverRepeated;
+control.children.push_back(commands);
+control.children.push_back(urgent);
+client->ConfigureStreams({control});
+```
 
 An optional `adaptive` policy configures each adaptive node's loss/latency
 targets, rate bounds, feedback timings and queue/in-flight limits. These are

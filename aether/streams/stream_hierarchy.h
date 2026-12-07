@@ -39,7 +39,7 @@ class HierarchicalStream final : public ByteIStream {
   StreamRoutePolicy routing_;
   StreamAdaptivePolicy adaptive_;
   Uid destination_;
-  std::shared_ptr<P2pStream> transport_;
+  std::shared_ptr<ByteIStream> transport_;
   std::unique_ptr<ByteIStream> delivery_;
   ByteIStream* stream_{};
   std::vector<std::unique_ptr<HierarchicalStream>> children_;

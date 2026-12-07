@@ -11,7 +11,10 @@ namespace ae {
 enum class StreamDelivery : std::uint8_t {
   kMessages,
   kReliable,
-  kAdaptiveDatagram
+  kAdaptiveDatagram,
+  // Each reliable stream has its own Adaptive instance and logical port.
+  kReliableOverAdaptive,
+  kReliableOverRepeated
 };
 struct StreamRoutePolicy {
   AE_REFLECT_MEMBERS(lan, direct_ip, cloud, keep_backup_channels, hole_punching)

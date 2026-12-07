@@ -794,6 +794,66 @@ void test_AdaptiveLossGoalsChangeControllerDecision() {
   TEST_ASSERT_TRUE(strict_controller.rate_bytes_per_second() <
                    tolerant_controller.rate_bytes_per_second());
 }
+
+void test_ReliableAdaptiveAndRepeatedChildrenDeliverInOrderWithLoss() {
+  Fixture fixture;
+  auto a = fixture.Add("reliable-adaptive-a");
+  auto b = fixture.Add("reliable-adaptive-b");
+  auto root = Definition(90, b->uid());
+  root.adaptive = StreamAdaptivePolicy{};
+  root.adaptive->latency_target = std::chrono::milliseconds{200};
+  auto adaptive = Definition(91);
+  adaptive.delivery = StreamDelivery::kReliableOverAdaptive;
+  auto repeated = Definition(92);
+  repeated.delivery = StreamDelivery::kReliableOverRepeated;
+  root.children = {adaptive, repeated};
+  a->ConfigureStreams({root});
+  root.destination = a->uid();
+  b->ConfigureStreams({root});
+
+  Proxy proxy{Loopback(*b), 2, 7};
+  auto update = [&] {
+    proxy.Update();
+    fixture.Update();
+    proxy.Update();
+  };
+  a->peer_transport()->Connect({b->uid(), proxy.endpoint()});
+  std::array senders{a->streams().Find(91), a->streams().Find(92)};
+  TEST_ASSERT_TRUE(Wait(
+      [&] {
+        return std::all_of(senders.begin(), senders.end(), [](auto* stream) {
+          return stream && stream->stream_info().is_writable;
+        });
+      },
+      update));
+  std::array<unsigned, 2> received{};
+  MultiSubscription subscriptions;
+  for (unsigned i = 0; i < senders.size(); ++i) {
+    auto* receiver = b->streams().Find(91 + i);
+    TEST_ASSERT_TRUE(senders[i]->stream_info().is_reliable);
+    subscriptions += receiver->out_data_event().Subscribe(
+        [&, i](DataBuffer const& data) {
+          auto const sequence = received[i]++;
+          TEST_ASSERT_TRUE(data == Payload(i, sequence, sequence == 3 ? 2500 : 128));
+        });
+  }
+  proxy.impair = true;
+  for (unsigned sequence = 0; sequence < 8; ++sequence) {
+    for (unsigned i = 0; i < senders.size(); ++i) {
+      senders[i]->Write(Payload(i, sequence, sequence == 3 ? 2500 : 128));
+    }
+  }
+  TEST_ASSERT_TRUE(Wait([&] { return received[0] == 8 && received[1] == 8; },
+                        update));
+  TEST_ASSERT_TRUE(proxy.dropped > 0);
+  for (auto* sender : senders) {
+    auto const stats = sender->statistics();
+    TEST_ASSERT_TRUE(stats[static_cast<std::size_t>(PeerRoute::kDirectIp)]
+                         .sent_messages > 0);
+    TEST_ASSERT_EQUAL_UINT(
+        0, stats[static_cast<std::size_t>(PeerRoute::kCloud)].sent_messages);
+  }
+}
 #  else
 void test_DisabledAdaptivePolicyCannotBeConfigured() {
   Fixture fixture;
@@ -929,6 +989,7 @@ int main() {
   RUN_TEST(test_InvalidAdaptivePoliciesPreserveWorkingHierarchy);
   RUN_TEST(test_AdaptivePoliciesControlActualPacketsOnSharedUdpRoute);
   RUN_TEST(test_AdaptiveLossGoalsChangeControllerDecision);
+  RUN_TEST(test_ReliableAdaptiveAndRepeatedChildrenDeliverInOrderWithLoss);
 #  else
   RUN_TEST(test_DisabledAdaptivePolicyCannotBeConfigured);
 #  endif

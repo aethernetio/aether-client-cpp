@@ -1,14 +1,22 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/streams/stream_hierarchy.h"
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 #include "aether/client.h"
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
+#  include "aether/adaptive_datagram/repeat_datagram_stream.h"
 #  include "aether/client_messages/p2p_adaptive_datagram_stream.h"
 #endif
 #include "aether/client_messages/p2p_safe_message_stream.h"
 namespace ae {
 namespace stream_hierarchy_internal {
+bool UsesAdaptive(StreamDelivery delivery) {
+  return delivery == StreamDelivery::kAdaptiveDatagram ||
+         delivery == StreamDelivery::kReliableOverAdaptive ||
+         delivery == StreamDelivery::kReliableOverRepeated;
+}
+
 void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
               std::set<std::uint32_t>& ids, unsigned depth = 0) {
   if (depth > 16) {
@@ -17,11 +25,11 @@ void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
   for (auto const& node : nodes) {
     auto uid = node.destination.empty() ? inherited : node.destination;
     if (uid.empty() || node.id == 0 || !ids.insert(node.id).second ||
-        ids.size() > 64 || node.delivery > StreamDelivery::kAdaptiveDatagram) {
+        ids.size() > 64 || node.delivery > StreamDelivery::kReliableOverRepeated) {
       throw std::invalid_argument("Invalid or duplicate stream definition");
     }
 #if !AE_SUPPORT_ADAPTIVE_DATAGRAM
-    if (node.delivery == StreamDelivery::kAdaptiveDatagram || node.adaptive) {
+    if (UsesAdaptive(node.delivery) || node.adaptive) {
       throw std::invalid_argument("Adaptive datagram support is disabled");
     }
 #endif
@@ -73,11 +81,27 @@ HierarchicalStream::HierarchicalStream(
   auto handle = client->message_stream_manager().CreatePort(
       destination, definition_.id, definition_.service);
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
-  if (definition_.delivery == StreamDelivery::kAdaptiveDatagram) {
-    delivery_ = std::make_unique<P2pAdaptiveDatagramStream>(
-        context, client, destination, std::move(handle), adaptive_.ToConfig(),
+  if (stream_hierarchy_internal::UsesAdaptive(definition_.delivery)) {
+    auto config = adaptive_.ToConfig();
+    auto transport = std::make_shared<P2pAdaptiveDatagramStream>(
+        context, client, destination, std::move(handle), config,
         RequestPolicy::MainServer{}, policy, sending);
-    stream_ = delivery_.get();
+    transport_ = transport;
+    stream_ = transport_.get();
+    if (definition_.delivery != StreamDelivery::kAdaptiveDatagram) {
+      auto safe_config = SafeStreamConfig::ForAdaptiveTransport(
+          config.latency_target, config.max_rate_bytes_per_second,
+          std::max<std::size_t>(16 * 1024, config.max_datagram_size));
+      std::shared_ptr<ByteIStream> carrier = transport;
+      if (definition_.delivery == StreamDelivery::kReliableOverRepeated) {
+        carrier = std::make_shared<RepeatDatagramStream>(
+            context, std::move(transport),
+            RepeatDatagramConfig{.latency_target = config.latency_target});
+      }
+      delivery_ = std::make_unique<P2pSafeStream>(
+          context, safe_config, std::move(carrier));
+      stream_ = delivery_.get();
+    }
   }
 #endif
   if (!stream_) {
@@ -120,12 +144,12 @@ void HierarchicalStream::Restream() { stream_->Restream(); }
 std::array<TransportStatistics, kPeerRouteCount>
 HierarchicalStream::statistics() const {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
-  if (definition_.delivery == StreamDelivery::kAdaptiveDatagram) {
-    return static_cast<P2pAdaptiveDatagramStream*>(delivery_.get())
+  if (stream_hierarchy_internal::UsesAdaptive(definition_.delivery)) {
+    return static_cast<P2pAdaptiveDatagramStream*>(transport_.get())
         ->transport_statistics();
   }
 #endif
-  return transport_->statistics();
+  return static_cast<P2pStream*>(transport_.get())->statistics();
 }
 StreamHierarchy::StreamHierarchy(
     AeContext context, Ptr<Client> const& client,
