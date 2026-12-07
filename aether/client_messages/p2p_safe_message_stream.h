@@ -41,7 +41,8 @@ class P2pSafeStream final : public ByteIStream {
                 std::shared_ptr<ByteIStream> transport);
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
   // Use one adaptive UDP route. Both peers must construct the same stack and
-  // configure reciprocal adaptive session IDs and the peer clock offset.
+  // configure reciprocal adaptive session IDs. Adaptive estimates clock
+  // offsets on the active route.
   // The datagram config controls pacing and per-attempt lifetimes. SafeStream
   // confirms complete messages and retries missing byte ranges.
   P2pSafeStream(AeContext const& ae_context, SafeStreamConfig config,
