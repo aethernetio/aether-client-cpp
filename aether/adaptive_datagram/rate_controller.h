@@ -103,7 +103,10 @@ class RateController {
   void ObserveLatency(Duration latency,
                       std::optional<TimePoint> sent_at = std::nullopt,
                       std::optional<Duration> admission_latency = std::nullopt);
-  void FeedbackReceived(TimePoint now, Duration rtt);
+  // A zero RTT means this receipt page carries no new timing sample.
+  // largest_received is the peer's high-water mark on the current path.
+  void FeedbackReceived(TimePoint now, Duration rtt,
+                        std::uint64_t largest_received = 0);
   void AcknowledgeSentAt(TimePoint sent_at);
   // Unique acknowledged wire bytes divided by a measurement interval. This
   // is a lower bound on capacity when the source is application limited.
@@ -164,8 +167,9 @@ class RateController {
   void IncreaseRate(std::uint64_t divisor = 20);
   void RecordTrendEvidence(TimePoint sent_at, bool delivered,
                            std::size_t payload_bytes, int gap_change);
+  bool AckProgressStalled(TimePoint now, std::optional<TimePoint> newest_in_flight) const;
   void UpdateLossTrend(TimePoint now, bool lower_blocked, bool sender_active,
-                       std::optional<TimePoint> newest_in_flight, bool has_demand);
+                       bool no_progress, bool has_demand);
   void ChangeTrendRate(TimePoint now, int basis_points);
 
   struct TrendBin {
@@ -205,6 +209,8 @@ class RateController {
   TimePoint last_control_at_;
   TimePoint last_feedback_at_;
   TimePoint latest_acknowledged_send_;
+  TimePoint last_ack_progress_at_;
+  std::uint64_t largest_received_{0};
   std::optional<TimePoint> feedback_expected_since_;
   TimePoint last_rate_change_at_;
   std::optional<Duration> loss_validation_window_;
@@ -224,6 +230,7 @@ class RateController {
   std::uint32_t healthy_intervals_{0};
   Duration latest_latency_{0};
   Duration smoothed_feedback_rtt_{0};
+  Duration feedback_rtt_variation_{0};
   bool pending_latency_violation_{false};
   Duration last_queue_age_{0};
   Duration last_reduced_queue_age_{0};

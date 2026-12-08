@@ -248,6 +248,67 @@ void test_LiveFeedbackWithoutNewReceiptsSlowsAnActiveSender() {
   TEST_ASSERT_EQUAL_UINT64(1, controller.metrics().ack_progress_backoffs);
 }
 
+void test_DelayedAdvancingReceiptsDoNotBackOffEitherMode() {
+  for (bool control_latency : {true, false}) {
+    Config config;
+    config.control_latency = control_latency;
+    config.latency_target = 3s;
+    RateController controller{config, At(0)};
+    // Simulate reports from a path with 1.4 s RTT, then an ACK train older
+    // than the current RTT sample. Each page advances the receive watermark.
+    for (unsigned ms = 100; ms <= 8000; ms += 100) {
+      auto const watermark = ms >= 1500 ? (ms - 1400) / 100 : 0U;
+      controller.FeedbackReceived(At(ms), ms <= 3000 ? Duration{1400ms} : Duration{40ms},
+                                  watermark);
+      controller.Update(At(ms), Duration{}, false, true, At(ms - 1));
+    }
+    TEST_ASSERT_EQUAL_UINT64(0, controller.metrics().ack_progress_backoffs);
+    TEST_ASSERT_EQUAL_UINT64(config.initial_rate_bytes_per_second,
+                             controller.rate_bytes_per_second());
+  }
+}
+
+void test_StalledAckGetsAnotherRttAfterRateReduction() {
+  Config config;
+  RateController controller{config, At(0)};
+  unsigned cuts = 0;
+  unsigned previous_cut_ms = 2000;
+  for (unsigned ms = 100; ms <= 6500; ms += 100) {
+    auto const advancing = ms <= 2000;
+    controller.FeedbackReceived(At(ms), advancing ? Duration{1400ms} : Duration{},
+                                advancing ? ms / 100 : 20U);
+    controller.Update(At(ms), Duration{}, false, true, At(ms - 1));
+    if (controller.metrics().ack_progress_backoffs > cuts) {
+      TEST_ASSERT_TRUE(ms >= previous_cut_ms + 1400);
+      previous_cut_ms = ms;
+      ++cuts;
+    }
+  }
+  TEST_ASSERT_TRUE(cuts >= 2);
+}
+
+void test_StuckWatermarkAndReorderedReportsDoNotRefreshProgress() {
+  for (bool control_latency : {true, false}) {
+    Config config;
+    config.control_latency = control_latency;
+    config.latency_target = 3s;
+    RateController controller{config, At(0)};
+    for (unsigned ms = 100; ms <= 6000; ms += 100) {
+      controller.FeedbackReceived(At(ms), Duration{100ms}, ms % 200 == 0 ? 42 : 41);
+      controller.Update(At(ms), Duration{}, false, true, At(ms - 1));
+    }
+    TEST_ASSERT_TRUE(controller.metrics().ack_progress_backoffs > 0);
+    TEST_ASSERT_TRUE(controller.rate_bytes_per_second() < config.initial_rate_bytes_per_second);
+    // Fresh progress on a new path, including smaller sequence numbers.
+    controller.ResetPath(At(6000));
+    for (unsigned ms = 6100; ms <= 9000; ms += 100) {
+      controller.FeedbackReceived(At(ms), Duration{40ms}, (ms - 6000) / 100);
+      controller.Update(At(ms), Duration{}, false, true, At(ms - 1));
+    }
+    TEST_ASSERT_EQUAL_UINT64(0, controller.metrics().ack_progress_backoffs);
+  }
+}
+
 void test_UnconfirmedCohortSlowsWithoutClaimingConfirmedLoss() {
   Config config;
   RateController controller{config, At(0)};
@@ -307,6 +368,9 @@ void test_PreviousPathOriginsCannotBackOffTheResetPath() {
 int test_recovery_controller() {
   UNITY_BEGIN();
   RUN_TEST(ae::test_recovery_controller::test_LiveFeedbackWithoutNewReceiptsSlowsAnActiveSender);
+  RUN_TEST(ae::test_recovery_controller::test_DelayedAdvancingReceiptsDoNotBackOffEitherMode);
+  RUN_TEST(ae::test_recovery_controller::test_StalledAckGetsAnotherRttAfterRateReduction);
+  RUN_TEST(ae::test_recovery_controller::test_StuckWatermarkAndReorderedReportsDoNotRefreshProgress);
   RUN_TEST(ae::test_recovery_controller::test_UnconfirmedCohortSlowsWithoutClaimingConfirmedLoss);
   RUN_TEST(ae::test_recovery_controller::
                test_DelayedLossCohortCannotPunishTheNewRate);

@@ -54,6 +54,7 @@ RateController::RateController(Config const& config, TimePoint now)
       last_control_at_{now},
       last_feedback_at_{now},
       latest_acknowledged_send_{now},
+      last_ack_progress_at_{now},
       feedback_expected_since_{now},
       last_rate_change_at_{now} {
   assert(valid_ && "Adaptive datagram configuration must be valid");
@@ -343,21 +344,30 @@ void RateController::ObserveDeliveryRate(TimePoint now,
   delivery_rate_from_backlog_ = backlogged_interval;
 }
 
-void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
+void RateController::FeedbackReceived(TimePoint now, Duration rtt,
+                                      std::uint64_t largest_received) {
   if (!valid_ || now < last_feedback_at_) {
     return;
   }
   latest_time_ = std::max(latest_time_, now);
   last_feedback_at_ = now;
-  metrics_.rtt = rtt;
+  if (largest_received > largest_received_) {
+    largest_received_ = largest_received;
+    last_ack_progress_at_ = now;
+  }
   if (!config_.control_latency && rtt != Duration::zero()) {
     auto& trend = loss_trend_;
     trend.rtts[trend.rtt_next] = rtt;
     trend.rtt_next = (trend.rtt_next + 1) % trend.rtts.size();
     trend.rtt_count = std::min(trend.rtt_count + 1, trend.rtts.size());
   }
-  if (config_.auto_loss_window && rtt != Duration::zero()) {
+  if (rtt != Duration::zero()) {
+    metrics_.rtt = rtt;
     auto const previous = std::uint64_t{smoothed_feedback_rtt_.count()};
+    auto const sample = std::uint64_t{rtt.count()};
+    auto const deviation = std::max(previous, sample) - std::min(previous, sample);
+    feedback_rtt_variation_ = Duration{previous == 0 ? sample / 2 :
+        (3ULL * feedback_rtt_variation_.count() + deviation) / 4};
     smoothed_feedback_rtt_ = previous == 0 ? rtt : Duration{static_cast<Duration::rep>(
         (7 * previous + rtt.count()) / 8)};
   }
@@ -368,7 +378,28 @@ void RateController::FeedbackReceived(TimePoint now, Duration rtt) {
 }
 
 void RateController::AcknowledgeSentAt(TimePoint sent_at) {
-  latest_acknowledged_send_ = std::max(latest_acknowledged_send_, sent_at);
+  if (sent_at > latest_acknowledged_send_) {
+    latest_acknowledged_send_ = sent_at;
+    last_ack_progress_at_ = std::max({last_ack_progress_at_, latest_time_, sent_at});
+  }
+}
+
+bool RateController::AckProgressStalled(
+    TimePoint now, std::optional<TimePoint> newest_in_flight) const {
+  if (!newest_in_flight || !feedback_expected_since_) {
+    return false;
+  }
+  auto const base = std::max(config_.feedback_timeout, config_.control_latency
+      ? std::min(config_.loss_window, Duration{1s}) : Duration{1s});
+  auto const estimate = smoothed_feedback_rtt_.count() + 4ULL * feedback_rtt_variation_.count();
+  auto const wait = std::max({std::uint64_t{base.count()}, std::uint64_t{metrics_.rtt.count()},
+                              static_cast<std::uint64_t>(estimate)});
+  auto const timeout = Duration{std::min<std::uint64_t>(wait, Duration::max().count())};
+  auto const epoch = std::max(*feedback_expected_since_, last_rate_change_at_);
+  // Require continued transmission in this rate epoch and no recent forward
+  // progress observed locally. A slow but advancing ACK train is healthy.
+  return rate_controller_internal::Elapsed(*newest_in_flight, epoch, timeout) &&
+         rate_controller_internal::Elapsed(now, last_ack_progress_at_, timeout);
 }
 
 void RateController::Update(TimePoint now, Duration local_queue_age,
@@ -413,8 +444,9 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
   }
   auto const new_outcomes = outcome_generation_ != evaluated_generation_;
   evaluated_generation_ = outcome_generation_;
+  auto const no_progress = sender_active && AckProgressStalled(now, newest_in_flight);
   if (!config_.control_latency) {
-    UpdateLossTrend(now, lower_blocked, sender_active, newest_in_flight, has_demand);
+    UpdateLossTrend(now, lower_blocked, sender_active, no_progress, has_demand);
     return;
   }
 
@@ -448,15 +480,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     return;
   }
 
-  // Repeated receipt pages can keep feedback alive while acknowledging only
-  // old packets. Bound the age of outstanding traffic sent under the current
-  // allowance, without penalizing a paused or application-limited sender.
-  auto const progress_origin = std::max({latest_acknowledged_send_, last_rate_change_at_,
-                                         feedback_expected_since_.value_or(now)});
-  auto const progress_timeout = std::max(config_.feedback_timeout,
-                                        std::min(config_.loss_window, Duration{1s}));
-  if (sender_active && newest_in_flight && metrics_.rate > config_.min_rate_bytes_per_second &&
-      rate_controller_internal::Elapsed(*newest_in_flight, progress_origin, progress_timeout)) {
+  if (no_progress && metrics_.rate > config_.min_rate_bytes_per_second) {
     if (rate_before_loss_probe_) {
       metrics_.rate = *rate_before_loss_probe_;
       rate_before_loss_probe_.reset();
@@ -654,6 +678,9 @@ void RateController::ResetPath(TimePoint now) {
   last_control_at_ = now;
   last_feedback_at_ = now;
   latest_acknowledged_send_ = now;
+  largest_received_ = 0;
+  last_ack_progress_at_ = now;
+  feedback_rtt_variation_ = Duration::zero();
   last_rate_change_at_ = now;
   feedback_expected_since_ = now;
   outcome_generation_ = 0;
@@ -736,13 +763,7 @@ void RateController::ChangeTrendRate(TimePoint now, int basis_points) {
 
 void RateController::UpdateLossTrend(TimePoint now, bool lower_blocked,
                                      bool sender_active,
-                                     std::optional<TimePoint> newest_in_flight,
-                                     bool has_demand) {
-  auto const progress_origin = std::max({latest_acknowledged_send_, last_rate_change_at_,
-                                         feedback_expected_since_.value_or(now)});
-  auto const no_progress = sender_active && newest_in_flight &&
-      rate_controller_internal::Elapsed(*newest_in_flight, progress_origin,
-                                          std::max(config_.feedback_timeout, Duration{1s}));
+                                     bool no_progress, bool has_demand) {
   if (metrics_.feedback_stale || feedback_timeout_pending_ || no_progress) {
     if ((feedback_timeout_pending_ || no_progress) &&
         (!last_decrease_at_ || rate_controller_internal::Elapsed(now, *last_decrease_at_, 3s))) {
