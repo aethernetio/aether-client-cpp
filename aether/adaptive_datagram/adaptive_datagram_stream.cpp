@@ -1061,7 +1061,11 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       last_live_sample = feedback.sampled_sequence;
     }
     if (new_report) {
-      controller.FeedbackReceived(now, rtt);
+      // The high-water mark advances even if this page covers older receipts
+      // or the sender has already retired this flight. It proves progress only.
+      auto const watermark = feedback.largest_sequence > previous_path_last_sequence
+                                 ? feedback.largest_sequence : 0;
+      controller.FeedbackReceived(now, fresh_sample ? rtt : Duration{}, watermark);
     }
     std::uint64_t new_wire_bytes = 0;
     auto const estimate = ClockEstimate(now);
@@ -1157,9 +1161,6 @@ struct AdaptiveDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       }
       FinishFlight(f);
       confirmed.splice(confirmed.end(), flights, current);
-    }
-    if (!confirmed.empty()) {
-      controller.AcknowledgeSentAt(confirmed.back().sent_at);
     }
     if (!delivery_measurement_at_) {
       delivery_measurement_at_ = now;

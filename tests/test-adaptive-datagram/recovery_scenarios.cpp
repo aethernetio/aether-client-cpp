@@ -330,6 +330,9 @@ class Simulation {
  private:
   static adaptive_datagram::Config SenderConfig() {
     adaptive_datagram::Config config;
+    // Both endpoints use network_.now(); the strict deadline check below
+    // compares timestamps on that same simulated clock.
+    config.auto_clock_sync = false;
     config.session_id = 1;
     config.peer_session_id = 2;
     return config;
