@@ -12,6 +12,8 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
   struct Registration {
     Uid token{};
     std::unique_ptr<PeerRecordCipher> cipher;
+    Address local{};
+    AddressPort endpoint{};
     Time enrolled{}, sent{};
     bool observed{};
     RxTimingConf timing;
@@ -76,7 +78,7 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
         method, challenge, registration.timing, registration.offline_timeout));
     if (cipher) {
       transport.SendRendezvous(
-          socket, settings.rendezvous->endpoint,
+          socket, registration.endpoint,
           PackRendezvousDatagram(registration.token, std::move(*cipher)));
     }
   }
@@ -85,17 +87,25 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
     if (!message) {
       return;
     }
-    if (message->method == RendezvousMethod::kGrant) {
+    auto const extended =
+        message->method == RendezvousMethod::kGrantWithEndpoint;
+    if (extended || message->method == RendezvousMethod::kGrant) {
       RendezvousGrant grant;
-      if (!PeerDecode(message->body, grant) || grant.token.empty()) {
+      auto endpoint = settings.rendezvous->endpoint;
+      if (extended != settings.rendezvous->DiscoverEndpoint() ||
+          !(extended ? PeerDecode(message->body, grant, endpoint)
+                     : PeerDecode(message->body, grant)) ||
+          grant.token.empty() || !ValidRendezvousEndpoint(endpoint)) {
         return;
       }
       auto found = registrations.find(grant.socket);
-      if (found == registrations.end() || found->second.token == grant.token) {
+      if (found == registrations.end() || found->second.token == grant.token ||
+          !PeerAddressesCompatible(found->second.local, endpoint.address)) {
         return;
       }
       auto& registration = found->second;
       registration.token = grant.token;
+      registration.endpoint = std::move(endpoint);
       registration.cipher =
           std::make_unique<PeerRecordCipher>(grant.upstream, grant.downstream);
       registration.observed = false;
@@ -136,16 +146,16 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
     }
   }
   void OnDatagram(Uid const& socket, PeerDatagram const& datagram) {
-    auto const& remote = settings.rendezvous->endpoint;
-    if (datagram.source.address != remote.address ||
-        datagram.source.port != remote.port) {
-      return;
-    }
     auto found = registrations.find(socket);
     if (found == registrations.end() || !found->second.cipher) {
       return;
     }
     auto& registration = found->second;
+    auto const& remote = registration.endpoint;
+    if (datagram.source.address != remote.address ||
+        datagram.source.port != remote.port) {
+      return;
+    }
     Uid token, challenge;
     DataBuffer cipher;
     if (!ParseRendezvousDatagram(datagram.data, token, cipher) ||
@@ -174,10 +184,13 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
   void Update() {
     auto now = Clock::now();
     auto sockets = transport.punch_sockets();
-    std::erase_if(sockets, [&](auto const& socket) {
-      return !PeerAddressesCompatible(socket.local.address,
-                                      settings.rendezvous->endpoint.address);
-    });
+    auto const discover = settings.rendezvous->DiscoverEndpoint();
+    if (!discover) {
+      std::erase_if(sockets, [&](auto const& socket) {
+        return !PeerAddressesCompatible(socket.local.address,
+                                        settings.rendezvous->endpoint.address);
+      });
+    }
     std::erase_if(registrations, [&](auto const& item) {
       return std::none_of(
           sockets.begin(), sockets.end(),
@@ -189,6 +202,7 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
         continue;
       }
       auto& registration = registrations[socket.id];
+      registration.local = socket.local.address;
       auto timing = transport.RxTiming(settings.rendezvous->uid);
       auto timeout = transport.OfflineDetectionTimeout();
       if (timing.interval != registration.timing.interval ||
@@ -206,7 +220,9 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
       if ((!registration.observed || timing.interval > Duration{}) &&
           now - registration.enrolled > enrollment_interval) {
         registration.enrolled = now;
-        Signal(RendezvousMethod::kEnroll,
+        auto const method = discover ? RendezvousMethod::kEnrollWithEndpoint
+                                     : RendezvousMethod::kEnroll;
+        Signal(method,
                PeerEncode(RendezvousEnrollment{
                    settings.app_id, instance, kDefaultCryptoLibProfile, socket,
                    settings.rendezvous->standard,

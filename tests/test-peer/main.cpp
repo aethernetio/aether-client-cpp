@@ -281,6 +281,7 @@ class SignalStream final : public ByteIStream {
   StreamUpdateEvent updated_;
   ActionPool<AeContext, PeerWriteAction, 128> writes_;
 };
+
 void test_PreparedPunchKeepsItsRouteBeforeLocalGo() {
   Authority ca;
   auto a = ca.Issue(), b = ca.Issue();

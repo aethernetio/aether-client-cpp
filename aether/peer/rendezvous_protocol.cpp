@@ -20,8 +20,9 @@ std::optional<RendezvousSignal> ParseRendezvousSignal(DataBuffer const& wire) {
   std::uint32_t magic{};
   RendezvousSignal signal;
   if (wire.size() > 16000 || !PeerDecode(wire, method, magic, signal.body) ||
-      magic != rendezvous_protocol_internal::kSignalMagic || method < 3 ||
-      method > 8) {
+      magic != rendezvous_protocol_internal::kSignalMagic ||
+      method < static_cast<MessageId>(RendezvousMethod::kEnroll) ||
+      method > static_cast<MessageId>(RendezvousMethod::kGrantWithEndpoint)) {
     return {};
   }
   signal.method = static_cast<RendezvousMethod>(method);
