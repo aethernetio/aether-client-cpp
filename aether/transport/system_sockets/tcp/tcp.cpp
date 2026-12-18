@@ -73,24 +73,35 @@ void TcpBase::OnConnection(ISocket::ConnectionState connection_state) {
 }
 
 void TcpBase::OnRecvData(Span<std::uint8_t> data) {
-  auto sl = std::scoped_lock{buffer_lock_};
   AETHER_TELED_DEBUG("Received data {}", data.size());
-  data_packet_collector_.AddData(data.data(), data.size());
-
-  // emit new data though scheduler stream
-  if (!read_event_.exchange(true)) {
-    ae_context_.scheduler().Task(read_event_sub_, [&]() {
-      auto sl = std::scoped_lock{buffer_lock_};
-      read_event_ = false;
-      for (auto data = data_packet_collector_.PopPacket(); !data.empty();
-           data = data_packet_collector_.PopPacket()) {
-        AETHER_TELE_DEBUG(kTcpTransportReceive,
-                          "Socket {} received data size {} \ndata{}", endpoint_,
-                          data.size(), data);
-        out_data_event_.Emit(data);
-      }
-    });
+  {
+    auto lock = std::scoped_lock{buffer_lock_};
+    data_packet_collector_.AddData(data.data(), data.size());
+    if (read_event_.exchange(true)) {
+      return;
+    }
   }
+
+  ae_context_.scheduler().Task(read_event_sub_, [&]() {
+    std::vector<std::vector<std::uint8_t>> packets;
+    {
+      auto lock = std::scoped_lock{buffer_lock_};
+      for (auto packet = data_packet_collector_.PopPacket(); !packet.empty();
+           packet = data_packet_collector_.PopPacket()) {
+        packets.push_back(std::move(packet));
+      }
+      read_event_ = false;
+    }
+
+    // A subscriber may write or disconnect and acquire the socket poller lock.
+    // The poller can already hold that lock while feeding the packet collector.
+    for (auto const& packet : packets) {
+      AETHER_TELE_DEBUG(kTcpTransportReceive,
+                        "Socket {} received data size {} \ndata{}", endpoint_,
+                        packet.size(), packet);
+      out_data_event_.Emit(packet);
+    }
+  });
 }
 void TcpBase::OnReadyToWrite() {}
 void TcpBase::OnSocketError() {
