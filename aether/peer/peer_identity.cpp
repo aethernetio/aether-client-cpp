@@ -29,7 +29,8 @@ void Client::ConfigurePeer(PeerSettings settings) {
 #  if AE_SUPPORT_HOLE_PUNCH
   if (settings.rendezvous &&
       (settings.rendezvous->uid == uid_ || settings.rendezvous->uid.empty() ||
-       !ValidRendezvousEndpoint(settings.rendezvous->endpoint) ||
+       (!settings.rendezvous->DiscoverEndpoint() &&
+        !ValidRendezvousEndpoint(settings.rendezvous->endpoint)) ||
        (!settings.rendezvous->standard && !settings.rendezvous->dual_socket))) {
     throw std::invalid_argument("Invalid rendezvous configuration");
   }

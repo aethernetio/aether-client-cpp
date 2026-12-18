@@ -60,7 +60,10 @@ enum class RendezvousMethod : MessageId {
   kConnect,
   kOffer,
   kReady,
-  kGo
+  kGo,
+  // The extended grant carries the advertised endpoint after the legacy grant.
+  kEnrollWithEndpoint,
+  kGrantWithEndpoint
 };
 enum class RendezvousUdpMethod : std::uint8_t {
   kRegister = 3,

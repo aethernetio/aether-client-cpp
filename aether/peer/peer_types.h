@@ -36,6 +36,9 @@ struct RendezvousSettings {
   AddressPort endpoint{};
   bool standard{true};
   bool dual_socket{true};
+
+  // A zero port requests the UDP endpoint on the authenticated signal stream.
+  bool DiscoverEndpoint() const { return endpoint.port == 0; }
 };
 
 struct PeerCertificate {

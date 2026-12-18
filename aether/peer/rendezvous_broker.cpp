@@ -54,12 +54,25 @@ struct RendezvousBroker::Impl {
     bool first_ready{}, second_ready{};
     Time created{Clock::now()}, sent{};
   };
-  Impl(SignalSender s, DatagramSender d)
-      : signal{std::move(s)}, datagram{std::move(d)} {}
+  Impl(SignalSender s, DatagramSender d, AddressPort endpoint)
+      : signal{std::move(s)},
+        datagram{std::move(d)},
+        advertised_endpoint{std::move(endpoint)} {}
   void Emit(Uid const& uid, RendezvousMethod method, DataBuffer body) {
     signal(uid, PackRendezvousSignal(method, std::move(body)));
   }
-  void Enroll(Uid const& sender, DataBuffer const& body) {
+  void Grant(Uid const& sender, RendezvousGrant const& grant, bool discover) {
+    if (discover) {
+      Emit(sender, RendezvousMethod::kGrantWithEndpoint,
+           PeerEncode(grant, advertised_endpoint));
+    } else {
+      Emit(sender, RendezvousMethod::kGrant, PeerEncode(grant));
+    }
+  }
+  void Enroll(Uid const& sender, DataBuffer const& body, bool discover) {
+    if (discover && !ValidRendezvousEndpoint(advertised_endpoint)) {
+      return;
+    }
     RendezvousEnrollment enrollment;
     if (!PeerDecode(body, enrollment) || enrollment.app.empty() ||
         enrollment.instance.empty() || enrollment.socket.id.empty() ||
@@ -77,7 +90,7 @@ struct RendezvousBroker::Impl {
       if (reg->uid == sender &&
           reg->enrollment.instance == enrollment.instance &&
           reg->enrollment.socket.id == enrollment.socket.id) {
-        Emit(sender, RendezvousMethod::kGrant, PeerEncode(reg->grant));
+        Grant(sender, reg->grant, discover);
         return;
       }
     }
@@ -99,7 +112,7 @@ struct RendezvousBroker::Impl {
                                                      reg->grant.upstream);
     auto grant = reg->grant;
     registrations.emplace(grant.token, std::move(reg));
-    Emit(sender, RendezvousMethod::kGrant, PeerEncode(grant));
+    Grant(sender, grant, discover);
   }
   void SendUdp(Registration& reg, AddressPort const& to,
                RendezvousUdpMethod method, Uid const& challenge,
@@ -247,12 +260,17 @@ struct RendezvousBroker::Impl {
   }
   SignalSender signal;
   DatagramSender datagram;
+  AddressPort const advertised_endpoint;
   std::map<Uid, std::unique_ptr<Registration>> registrations;
   std::map<std::tuple<AppId, Uid, Uid>, Request> requests;
   std::map<std::tuple<AppId, Uid, Uid>, Job> jobs;
 };
 RendezvousBroker::RendezvousBroker(SignalSender signal, DatagramSender datagram)
-    : impl_{std::make_unique<Impl>(std::move(signal), std::move(datagram))} {}
+    : RendezvousBroker(std::move(signal), std::move(datagram), {}) {}
+RendezvousBroker::RendezvousBroker(SignalSender signal, DatagramSender datagram,
+                                   AddressPort advertised_endpoint)
+    : impl_{std::make_unique<Impl>(std::move(signal), std::move(datagram),
+                                   std::move(advertised_endpoint))} {}
 RendezvousBroker::~RendezvousBroker() = default;
 void RendezvousBroker::ReceiveSignal(Uid const& sender,
                                      DataBuffer const& wire) {
@@ -263,8 +281,10 @@ void RendezvousBroker::ReceiveSignal(Uid const& sender,
   if (!message) {
     return;
   }
-  if (message->method == RendezvousMethod::kEnroll) {
-    impl_->Enroll(sender, message->body);
+  if (message->method == RendezvousMethod::kEnroll ||
+      message->method == RendezvousMethod::kEnrollWithEndpoint) {
+    impl_->Enroll(sender, message->body,
+                  message->method == RendezvousMethod::kEnrollWithEndpoint);
   } else if (message->method == RendezvousMethod::kConnect) {
     RendezvousConnect request;
     if (!PeerDecode(message->body, request) || request.peer.empty() ||

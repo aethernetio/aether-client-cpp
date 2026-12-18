@@ -282,8 +282,12 @@ class SignalStream final : public ByteIStream {
   StreamUpdateEvent updated_;
   ActionPool<AeContext, PeerWriteAction, 128> writes_;
 };
+enum class RendezvousEndpointMode { kExplicit, kDiscoverLeft };
+
 void RunRendezvous(bool standard, bool dual, bool different_app = false,
-                   bool congested = false) {
+                   bool congested = false,
+                   RendezvousEndpointMode endpoints =
+                       RendezvousEndpointMode::kExplicit) {
   Authority ca;
   auto a = ca.Issue(), b = ca.Issue();
   Context context;
@@ -298,6 +302,10 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
                          standard,
                          dual};
   auto other = settings;
+  auto const discover = endpoints == RendezvousEndpointMode::kDiscoverLeft;
+  if (discover) {
+    settings.rendezvous->endpoint = {};
+  }
   if (different_app) {
     other.app_id = RandomPeerToken();
   }
@@ -336,17 +344,29 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
     }
   }
   SignalStream left{ctx}, right{ctx};
+  bool discovered_grant = false;
+  bool legacy_grant = false;
   RendezvousBroker broker{[&](Uid const& uid, DataBuffer wire) {
                             if (uid == a.certificate.uid) {
+                              if (auto signal = ParseRendezvousSignal(wire)) {
+                                discovered_grant |= signal->method ==
+                                    RendezvousMethod::kGrantWithEndpoint;
+                              }
                               left.Receive(wire);
                             }
                             if (uid == b.certificate.uid) {
+                              if (auto signal = ParseRendezvousSignal(wire)) {
+                                legacy_grant |= signal->method ==
+                                    RendezvousMethod::kGrant;
+                              }
                               right.Receive(wire);
                             }
                           },
                           [&](AddressPort const& endpoint, DataBuffer wire) {
                             udp.Send(endpoint, wire);
-                          }};
+                          },
+                          discover ? other.rendezvous->endpoint
+                                   : AddressPort{}};
   auto release_delayed =
       std::chrono::steady_clock::now() + std::chrono::milliseconds{600};
   std::vector<DataBuffer> delayed_enrollments;
@@ -421,6 +441,8 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
     }
   }
   TEST_ASSERT_TRUE(broker.registered_sockets() >= 2);
+  TEST_ASSERT_EQUAL(discover, discovered_grant);
+  TEST_ASSERT_TRUE(legacy_grant);
   if (different_app) {
     TEST_ASSERT_FALSE(first.BestPath(b.certificate.uid).has_value());
     return;
@@ -488,6 +510,10 @@ void RunRendezvous(bool standard, bool dual, bool different_app = false,
 }
 void test_StandardRendezvousUsesRegisteredUdpSockets() {
   RunRendezvous(true, false);
+}
+void test_RendezvousDiscoversEndpointAlongsideLegacyClient() {
+  RunRendezvous(false, true, false, false,
+                RendezvousEndpointMode::kDiscoverLeft);
 }
 void test_PreparedPunchKeepsItsRouteBeforeLocalGo() {
   Authority ca;
@@ -2517,6 +2543,7 @@ int main() {
   RUN_TEST(test_MalformedPacketsAreRejected);
   RUN_TEST(test_RealUdpDirectConnectionOffline);
   RUN_TEST(test_StandardRendezvousUsesRegisteredUdpSockets);
+  RUN_TEST(test_RendezvousDiscoversEndpointAlongsideLegacyClient);
   RUN_TEST(test_PreparedPunchKeepsItsRouteBeforeLocalGo);
   RUN_TEST(test_StaleAttemptsDoNotStarveAnyRendezvousLane);
   RUN_TEST(test_IncomingAuthenticatedPingsDoNotHideMissingPongs);

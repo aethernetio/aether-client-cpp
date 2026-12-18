@@ -13,7 +13,8 @@ struct RendezvousService::Impl : std::enable_shared_from_this<Impl> {
     Subscription received;
     Clock::time_point used{Clock::now()};
   };
-  Impl(AeContext c, Ptr<Client> const& cl, Address address, std::uint16_t port)
+  Impl(AeContext c, Ptr<Client> const& cl, Address address, std::uint16_t port,
+       Address advertised_address)
       : context{c},
         client{cl},
         socket{std::move(address), port},
@@ -22,7 +23,8 @@ struct RendezvousService::Impl : std::enable_shared_from_this<Impl> {
                },
                [this](AddressPort const& to, DataBuffer wire) {
                  socket.Send(to, wire);
-               }} {}
+               },
+               {std::move(advertised_address), socket.port()}} {}
   void Start() {
     std::weak_ptr<Impl> weak = shared_from_this();
     incoming = client->message_stream_manager().new_port_event().Subscribe(
@@ -107,8 +109,13 @@ struct RendezvousService::Impl : std::enable_shared_from_this<Impl> {
 RendezvousService::RendezvousService(AeContext context,
                                      Ptr<Client> const& client,
                                      Address bind_address, std::uint16_t port)
+    : RendezvousService(context, client, std::move(bind_address), port, {}) {}
+RendezvousService::RendezvousService(AeContext context,
+                                     Ptr<Client> const& client,
+                                     Address bind_address, std::uint16_t port,
+                                     Address advertised_address)
     : impl_{std::make_shared<Impl>(context, client, std::move(bind_address),
-                                   port)} {
+                                   port, std::move(advertised_address))} {
   impl_->Start();
 }
 RendezvousService::~RendezvousService() { impl_->Stop(); }

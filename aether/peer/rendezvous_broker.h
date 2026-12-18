@@ -14,6 +14,8 @@ class RendezvousBroker {
   using SignalSender = std::function<void(Uid const&, DataBuffer)>;
   using DatagramSender = std::function<void(AddressPort const&, DataBuffer)>;
   RendezvousBroker(SignalSender signal, DatagramSender datagram);
+  RendezvousBroker(SignalSender signal, DatagramSender datagram,
+                   AddressPort advertised_endpoint);
   ~RendezvousBroker();
   RendezvousBroker(RendezvousBroker const&) = delete;
   RendezvousBroker& operator=(RendezvousBroker const&) = delete;

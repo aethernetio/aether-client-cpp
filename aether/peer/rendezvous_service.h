@@ -13,6 +13,9 @@ class RendezvousService {
  public:
   RendezvousService(AeContext context, Ptr<Client> const& client,
                     Address bind_address, std::uint16_t port);
+  RendezvousService(AeContext context, Ptr<Client> const& client,
+                    Address bind_address, std::uint16_t port,
+                    Address advertised_address);
   ~RendezvousService();
   RendezvousService(RendezvousService const&) = delete;
   RendezvousService& operator=(RendezvousService const&) = delete;
