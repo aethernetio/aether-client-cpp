@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <utility>
+
 #include <unity.h>
 
 #include "aether/events/details/event_handler.h"
@@ -124,6 +126,39 @@ void test_MapTeardownDestroysHandlers() {
   TEST_ASSERT_EQUAL(4, destructions);
 }
 
+struct ReentrantHandler : events::IHandler {
+  using OnDestroy = void (*)(void*);
+  ReentrantHandler(OnDestroy on_destroy, void* context)
+      : on_destroy_{on_destroy}, context_{context} {}
+  ReentrantHandler(ReentrantHandler&& other) noexcept
+      : IHandler{std::move(other)},
+        on_destroy_{std::exchange(other.on_destroy_, nullptr)},
+        context_{other.context_} {}
+  ~ReentrantHandler() override {
+    if (on_destroy_) on_destroy_(context_);
+  }
+
+ private:
+  OnDestroy on_destroy_;
+  void* context_;
+};
+
+void test_MapTeardownAllowsReentrantPrune() {
+  using ReentrantMap = events::EventHandlerMap<3, sizeof(ReentrantHandler),
+                                               alignof(ReentrantHandler)>;
+  int destructions = 0;
+  {
+    ReentrantMap map;
+    auto prune_self = [](void* map) {
+      static_cast<ReentrantMap*>(map)->Prune(1);
+    };
+    auto count = [](void* count) { ++*static_cast<int*>(count); };
+    TEST_ASSERT_NOT_NULL(map.Add(1, ReentrantHandler{prune_self, &map}));
+    TEST_ASSERT_NOT_NULL(map.Add(1, ReentrantHandler{count, &destructions}));
+  }
+  TEST_ASSERT_EQUAL(1, destructions);
+}
+
 void test_CapacityOverflowAndReuseAfterPrune() {
   int destructions = 0;
   auto map = Map{};
@@ -149,6 +184,7 @@ int test_event_handler_map() {
   RUN_TEST(test_PruneRetainsReferencedHandlersWithoutDeactivating);
   RUN_TEST(test_PruneDeactivatedRetainsActiveHandlers);
   RUN_TEST(test_MapTeardownDestroysHandlers);
+  RUN_TEST(test_MapTeardownAllowsReentrantPrune);
   RUN_TEST(test_CapacityOverflowAndReuseAfterPrune);
   return UNITY_END();
 }

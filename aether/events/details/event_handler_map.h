@@ -147,8 +147,13 @@ auto EventHandlerMap<Capacity, ElemSize, ElemAlign>::Get(Key key)
 template <std::size_t Capacity, std::size_t ElemSize, std::size_t ElemAlign>
 auto EventHandlerMap<Capacity, ElemSize, ElemAlign>::Destroy(
     Iterator iterator) noexcept -> Iterator {
-  pool_.destroy(iterator->second);
-  return events_map_.erase(iterator);
+  auto const key = iterator->first;
+  auto* handler = iterator->second;
+  // Captured subscriptions can reenter the map while the handler is destroyed.
+  // Make the handler undiscoverable first and reacquire the iterator afterward.
+  events_map_.erase(iterator);
+  pool_.destroy(handler);
+  return events_map_.lower_bound(key);
 }
 
 }  // namespace ae::events
