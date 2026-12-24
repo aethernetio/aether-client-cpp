@@ -1946,10 +1946,10 @@ void test_ClientPresenceReportsPeerRoutesWithoutAethernet() {
   a->ConfigurePeer(settings);
   b->ConfigurePeer(settings);
   TEST_ASSERT_TRUE(wait([&] {
-    return a->GetPeerPresence(b->uid()).IsOnlineVia(OnlineType::kLan);
+    auto const presence = a->GetPeerPresence(b->uid());
+    return presence.IsOnlineVia(OnlineType::kLan) &&
+           !presence.IsOnlineVia(OnlineType::kDirectIp);
   }));
-  TEST_ASSERT_FALSE(
-      a->GetPeerPresence(b->uid()).IsOnlineVia(OnlineType::kDirectIp));
   auto policy = a->connectivity_policy().Load();
   auto now = Now();
   policy->ConfirmServerPong(7, now, now, std::chrono::seconds{7},

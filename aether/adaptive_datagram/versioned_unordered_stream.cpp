@@ -689,7 +689,7 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
     Append(frame, item.version);
     Append(frame, static_cast<std::uint32_t>(item.bytes.size()));
     Append(frame, static_cast<std::uint32_t>(item.offset));
-    auto start = item.bytes.begin() + item.offset;
+    auto const* start = item.bytes.data() + item.offset;
     frame.insert(frame.end(), start, start + size);
     Dispatch(std::move(frame), {key, item.version, size, false});
   }

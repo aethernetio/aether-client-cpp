@@ -1191,6 +1191,29 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
           known_instances[path->discovery_instance] = path->view.uid;
         }
         path->view.authenticated = true;
+#  if AE_SUPPORT_LAN && AE_SUPPORT_DIRECT_IP
+        // A reciprocal UDP hello can precede the multicast advertisement.
+        // Reconcile both handshake orders once the same peer has proven the
+        // LAN route. Preserve explicitly dialed direct connections.
+        if (settings.discovery && path->view.protocol == Protocol::kUdp) {
+          for (auto& other : paths) {
+            if (!other->view.authenticated || other->socket != path->socket ||
+                other->view.uid != path->view.uid ||
+                other->view.protocol != Protocol::kUdp ||
+                !peer_transport_internal::SameEndpoint(other->endpoint,
+                                                      path->endpoint)) {
+              continue;
+            }
+            auto& incoming = path->route == PeerRoute::kLan ? *other : *path;
+            auto const& lan = path->route == PeerRoute::kLan ? *path : *other;
+            if (!incoming.outgoing && incoming.route == PeerRoute::kDirectIp &&
+                lan.route == PeerRoute::kLan && !lan.discovery_instance.empty()) {
+              incoming.route = PeerRoute::kLan;
+              incoming.view.route = PeerRoute::kLan;
+            }
+          }
+        }
+#  endif
         path->view.connected = !AE_ENABLE_PING;
         path->received = Clock::now();
         path->published = true;
