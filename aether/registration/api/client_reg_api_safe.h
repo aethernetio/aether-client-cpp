@@ -22,12 +22,22 @@
 #if AE_SUPPORT_REGISTRATION
 
 #  include "aether/api_protocol/api_protocol.h"
+#include "aether/registration/api/recovery_result.h"
 
 namespace ae {
 class ClientRegApiSafe final : public DeclareApi<ClientRegApiSafe> {
  public:
-  // Here only return result api implemented, which is default
-  API_LIST()
+  explicit ClientRegApiSafe(Event<void(RecoveryResult const&)>& recovered)
+      : recovered_{&recovered} {}
+
+  void SendRecoveredClientState(RecoveryResult const& result) {
+    recovered_->Emit(result);
+  }
+
+  API_LIST(METHOD(69, SendRecoveredClientState))
+
+ private:
+  Event<void(RecoveryResult const&)>* recovered_;
 };
 }  // namespace ae
 

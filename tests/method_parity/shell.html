@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Aether local method parity</title>
+<pre id="result">Running local WebSocket fixture</pre>
+<script>
+var Module = {
+  print(line) {
+    document.querySelector('#result').textContent = line;
+  }
+};
+</script>
+{{{ SCRIPT }}}
+</html>

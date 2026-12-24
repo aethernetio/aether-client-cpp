@@ -31,9 +31,39 @@ ClientApiUnsafe::ClientApiUnsafe(EventSystem& event_system,
       my_ip_event{event_system},
 
       decrypt_provider_{&decrypt_provider},
-      client_safe_api_{event_system} {}
+      client_safe_api_{event_system},
+      recovered_client_state_event_{event_system}
+#if AE_SUPPORT_REGISTRATION
+      , client_reg_safe_api_{recovered_client_state_event_}
+#endif
+{}
+
+void ClientApiUnsafe::SendRecoveredClientState(RecoveryResult result) {
+  recovered_client_state_event_.Emit(result);
+}
+
+#if AE_SUPPORT_REGISTRATION
+void ClientApiUnsafe::EnterRegistration(SubApi<ClientRegApiSafe> stream) {
+  auto& context = server_context();
+  auto payload = decrypt_provider_->Decrypt(std::move(stream).buffer());
+  auto parser = ApiParser{context.protocol_context(), payload};
+  if (payload.empty() || !parser.Parse(client_reg_safe_api_)) {
+    context.reader().Cancel();
+  }
+}
+#endif
 
 void ClientApiUnsafe::SendSafeApiData(SubApi<ClientApiSafe> sub_api) {
+  ParseSafeApiData(std::move(sub_api), std::nullopt);
+}
+
+void ClientApiUnsafe::SendSafeApiDataMulti(std::int16_t back_id,
+                                          SubApi<ClientApiSafe> sub_api) {
+  ParseSafeApiData(std::move(sub_api), back_id);
+}
+
+void ClientApiUnsafe::ParseSafeApiData(SubApi<ClientApiSafe> sub_api,
+                                      std::optional<std::int16_t> back_id) {
   auto unsafe_data = decrypt_provider_->Decrypt(std::move(sub_api).buffer());
   AETHER_TELED_DEBUG("Client api unsafe bytes {}", unsafe_data.size());
 
@@ -41,7 +71,11 @@ void ClientApiUnsafe::SendSafeApiData(SubApi<ClientApiSafe> sub_api) {
   // A response marker applies only to this decrypted packet.
   client_safe_api_.ResetResponseContext();
   // not fully parsed
-  if (!parser.Parse(client_safe_api_)) {
+  auto const previous_back_id = client_safe_api_.response_back_id_;
+  client_safe_api_.response_back_id_ = back_id;
+  auto const parsed = parser.Parse(client_safe_api_);
+  client_safe_api_.response_back_id_ = previous_back_id;
+  if (!parsed) {
     server_context().reader().Cancel();
   }
 }

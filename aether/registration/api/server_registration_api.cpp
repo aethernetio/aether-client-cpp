@@ -19,7 +19,23 @@
 #if AE_SUPPORT_REGISTRATION
 
 namespace ae {
-ServerRegistrationApi::ServerRegistrationApi(IEncryptProvider&) {}
+ServerRegistrationApi::ServerRegistrationApi(IEncryptProvider& global_encrypt)
+    : global_encrypt_{&global_encrypt} {}
+
+void ServerRegistrationApi::Registration(
+    std::string const& salt, std::string const& suffix,
+    std::vector<std::uint32_t> const& passwords, Uid const& parent,
+    SubApi<GlobalRegServerApi> calls) {
+  auto payload = std::move(calls)(global_api_, client_context());
+  ClientMethod<&ServerRegistrationApi::Registration>(
+      salt, suffix, passwords, parent, global_encrypt_->Encrypt(payload));
+}
+
+void ServerRegistrationApi::Recovery(Uid const& uid, Key const& old_master_key,
+                                     Key const& new_master_key) {
+  ClientMethod<&ServerRegistrationApi::Recovery>(uid, old_master_key,
+                                                 new_master_key);
+}
 
 
 void ServerRegistrationApi::RegistrationDirect(
