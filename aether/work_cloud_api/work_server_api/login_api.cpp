@@ -27,7 +27,7 @@ void LoginApi::LoginByUid(Uid const& uid, SubApi<AuthorizedApi> sub_api) {
   auto auth_data = std::move(sub_api)(auth_api_, client_context());
   AETHER_TELED_DEBUG("Login uid {} bytes {}", uid, auth_data.size());
   auto enc_data = encrypt_provider_->Encrypt(auth_data);
-  ClientMethod<&LoginApi::LoginByAlias>(uid, std::move(enc_data));
+  ClientMethod<&LoginApi::LoginByUid>(uid, std::move(enc_data));
 }
 
 void LoginApi::LoginByAlias(Uid const& alias, SubApi<AuthorizedApi> sub_api) {
@@ -38,6 +38,20 @@ void LoginApi::LoginByAlias(Uid const& alias, SubApi<AuthorizedApi> sub_api) {
   AETHER_TELED_DEBUG("Login alias {} bytes {}", alias, auth_data.size());
   auto enc_data = encrypt_provider_->Encrypt(auth_data);
   ClientMethod<&LoginApi::LoginByAlias>(alias, std::move(enc_data));
+}
+
+void LoginApi::LoginByUidMulti(Uid const& uid, std::int16_t back_id,
+                              SubApi<AuthorizedApi> calls) {
+  auto data = std::move(calls)(auth_api_, client_context());
+  ClientMethod<&LoginApi::LoginByUidMulti>(
+      uid, back_id, encrypt_provider_->Encrypt(data));
+}
+
+void LoginApi::LoginByAliasMulti(Uid const& alias, std::int16_t back_id,
+                                SubApi<AuthorizedApi> calls) {
+  auto data = std::move(calls)(auth_api_, client_context());
+  ClientMethod<&LoginApi::LoginByAliasMulti>(
+      alias, back_id, encrypt_provider_->Encrypt(data));
 }
 
 void LoginApi::GetTimeUtc() { ClientMethod<&LoginApi::GetTimeUtc>(); }

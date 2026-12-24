@@ -23,8 +23,8 @@ void GlobalRegServerApi::SetMasterKey(Key const& key) {
 }
 
 
-void GlobalRegServerApi::Finish() {
-  ClientMethod<&GlobalRegServerApi::Finish>();
+ApiPromise<RegistrationResponse> GlobalRegServerApi::Finish() {
+  return ClientMethod<&GlobalRegServerApi::Finish>();
 }
 
 }  // namespace ae

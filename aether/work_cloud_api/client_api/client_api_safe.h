@@ -17,6 +17,8 @@
 #ifndef AETHER_WORK_CLOUD_API_CLIENT_API_CLIENT_API_SAFE_H_
 #define AETHER_WORK_CLOUD_API_CLIENT_API_CLIENT_API_SAFE_H_
 
+#include <optional>
+
 #include "aether/types/uid.h"
 
 #include "aether/api_protocol/api_protocol.h"
@@ -29,6 +31,9 @@
 #include "aether/work_cloud_api/cloud_configs.h"
 #include "aether/work_cloud_api/server_descriptor.h"
 
+#include "aether/work_cloud_api/server_api_by_uid.h"
+#include "aether/work_cloud_api/work_replies.h"
+
 namespace ae {
 struct AccessGroup {
   AE_REFLECT_MEMBERS(owner, id, data);
@@ -37,12 +42,6 @@ struct AccessGroup {
   DataBuffer data;
 };
 
-struct AccessCheckResult {
-  AE_REFLECT_MEMBERS(source_uid, target_uid, has_access);
-  Uid source_uid;
-  Uid target_uid;
-  bool has_access;
-};
 
 class ClientApiSafe : public DeclareApi<ClientApiSafe> {
  public:
@@ -84,6 +83,9 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
 
   ReturnResultApi return_result;
 
+  void ClientInteraction(Uid const& uid, SubApi<ServerApiByUidClient> calls);
+  ServerApiByUidClient& by_uid() { return by_uid_; }
+
   void PingAck();
   void SendClientTiming(Uid const& uid, ClientTiming const& timing);
   void SendSignedUid(std::vector<Key> const& keys,
@@ -92,20 +94,75 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
 
   Event<void()> ping_ack_event;
 
-  API_LIST(METHOD(3, ChangeParent), METHOD(4, ChangeAlias),
+  void ProbeReport(ae::ProbeReport report);
+  void SendAddToAccessGroupResult(Uid group_id, Uid uid, bool ok);
+  void SendRemoveFromAccessGroupResult(Uid group_id, Uid uid, bool ok);
+  void SendAccessGroupsOfClient(Uid uid, std::vector<Uid> group_ids);
+  void SendAccessGroup(WorkAccessGroup group);
+  void SendClientActivity(Uid uid, std::vector<ClientActivity> activities);
+  void SendClientLogs(Uid uid, std::vector<ClientLogEntry> logs);
+  void SendClientConnections(Uid uid, std::vector<ClientConnectionInfo> connections);
+  void SendClientMessages(Uid uid, std::vector<MessageInfo> messages);
+  void SendUap(Uid uid, Uap uap);
+  void SendWebRtcSession(Uid uid, WebRtcSession session);
+  void SendServers(std::vector<ServerDescriptorWithGeo> servers);
+  void SendSelfDestructAck();
+  void SendOpenReceiveWindowAck();
+  void SendAlias(Uid alias);
+  void SendSetAliasAck();
+  void SendAccessedClients(Uid uid, std::vector<Uid> clients);
+  void SendAccessCheckResult2(Uid uid1, Uid uid2, bool ok);
+  void SendAccessCheckAck(Uid uid);
+  void SendNewAccessGroupId(Uid owner, Uid group_id);
+
+  void ReceiveAccessGroups(std::vector<WorkAccessGroup> groups);
+
+  void ReceiveAccessGroupForClient(Uid uid, std::vector<Uid> groups);
+
+  void ReceiveAddItemsToAccessGroup(Uid id, std::vector<Uid> groups);
+
+  void ReceiveRemoveItemsFromAccessGroup(Uid id, std::vector<Uid> groups);
+
+  void ReceiveAddAccessGroupsToClient(Uid uid, std::vector<Uid> groups);
+
+  void ReceiveRemoveAccessGroupsFromClient(Uid uid, std::vector<Uid> groups);
+
+  auto const& work_reply_event() const { return work_reply_event_; }
+
+  API_LIST(METHOD(23, ProbeReport),
+           METHOD(27, SendAddToAccessGroupResult),
+           METHOD(28, SendRemoveFromAccessGroupResult),
+           METHOD(30, SendAccessGroupsOfClient),
+           METHOD(31, SendAccessGroup),
+           METHOD(34, SendClientActivity),
+           METHOD(35, SendClientLogs),
+           METHOD(36, SendClientConnections),
+           METHOD(37, SendClientMessages),
+           METHOD(38, SendUap),
+           METHOD(39, SendWebRtcSession),
+           METHOD(40, SendServers),
+           METHOD(42, SendSelfDestructAck),
+           METHOD(43, SendOpenReceiveWindowAck),
+           METHOD(44, SendAlias),
+           METHOD(45, SendSetAliasAck),
+           METHOD(32, SendAccessedClients),
+           METHOD(33, SendAccessCheckResult2),
+           METHOD(29, SendAccessCheckAck),
+           METHOD(26, SendNewAccessGroupId),
+           METHOD(3, ChangeParent), METHOD(4, ChangeAlias),
            METHOD(5, NewChildren), METHOD(6, SendMessages),
            METHOD(7, SendServerDescriptor), METHOD(8, SendServerDescriptors),
            METHOD(9, SendCloud), METHOD(10, SendClouds),
-           METHOD(11, RequestTelemetry), METHOD(12, SendAccessGroups),
-           METHOD(13, SendAccessGroupForClient),
-           METHOD(14, AddItemsToAccessGroup),
-           METHOD(15, RemoveItemsFromAccessGroup),
-           METHOD(16, AddAccessGroupsToClient),
-           METHOD(17, RemoveAccessGroupsFromClient),
+           METHOD(11, RequestTelemetry), METHOD(12, ReceiveAccessGroups),
+           METHOD(13, ReceiveAccessGroupForClient),
+           METHOD(14, ReceiveAddItemsToAccessGroup),
+           METHOD(15, ReceiveRemoveItemsFromAccessGroup),
+           METHOD(16, ReceiveAddAccessGroupsToClient),
+           METHOD(17, ReceiveRemoveAccessGroupsFromClient),
            METHOD(18, SendAllAccessedClients),
            METHOD(19, SendAccessCheckResults), METHOD(20, SendMessage),
 
-           METHOD(21, SendCLoudConfig), METHOD(24, PingAck),
+           METHOD(21, SendCLoudConfig), METHOD(22, ClientInteraction), METHOD(24, PingAck),
            METHOD(41, SendClientTiming), METHOD(71, SendSignedUid),
            METHOD(72, OnSessionId), METHOD(73, OnResponseFor));
 
@@ -118,6 +175,10 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
   auto const& send_cloud_configs() { return send_cloud_configs_; }
   auto const& client_timing_event() const { return client_timing_event_; }
 
+  std::optional<std::int16_t> response_back_id() const {
+    return response_back_id_;
+  }
+
   std::uint64_t session_id() const { return session_id_; }
   std::uint64_t response_session_id() const { return response_session_id_; }
   void ResetResponseContext() { response_session_id_ = 0; }
@@ -127,6 +188,10 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
   auto const& ping_ack_context_event() { return ping_ack_context_event_; }
 
  private:
+  friend class ClientApiUnsafe;
+  std::optional<std::int16_t> response_back_id_;
+  ServerApiByUidClient by_uid_;
+  Event<void(WorkReply const&)> work_reply_event_;
   Event<void(std::vector<Key> const&, std::vector<Sign> const&)>
       signed_uid_event_;
   Event<void(AeMessage const& message)> send_message_event_;

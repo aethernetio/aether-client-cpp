@@ -29,6 +29,8 @@
 #include "aether/crypto/signed_key.h"
 #include "aether/work_cloud_api/server_descriptor.h"
 #include "aether/registration/api/server_registration_api.h"
+#include "aether/registration/api/client_reg_api_safe.h"
+#include "aether/registration/api/recovery_result.h"
 #include "aether/types/server_id.h"
 #include "aether/types/uid.h"
 
@@ -51,6 +53,8 @@ class ClientApiUnsafe : public DeclareApi<ClientApiUnsafe> {
                            IDecryptProvider& decrypt_provider);
 
   void SendSafeApiData(SubApi<ClientApiSafe> sub_api);
+  void SendSafeApiDataMulti(std::int16_t back_id,
+                            SubApi<ClientApiSafe> sub_api);
 
   Event<void(SignedKey)> server_pub_key_event;
   Event<void(PowParams)> pow_params_event;
@@ -62,6 +66,14 @@ class ClientApiUnsafe : public DeclareApi<ClientApiUnsafe> {
 
 
 
+  auto const& recovered_client_state_event() const {
+    return recovered_client_state_event_;
+  }
+  void SendRecoveredClientState(RecoveryResult result);
+#if AE_SUPPORT_REGISTRATION
+  void EnterRegistration(SubApi<ClientRegApiSafe> stream);
+#endif
+
   void SendAsymmetricPublicKey(SignedKey key);
   void SendPowParams(PowParams params);
   void SendResolvedServers(std::vector<ServerDescriptor> servers);
@@ -71,16 +83,28 @@ class ClientApiUnsafe : public DeclareApi<ClientApiUnsafe> {
   void SendCurrentTimeUtc(std::int64_t time);
   void SendMyIpInfo(InfoIp info);
 
-  API_LIST(METHOD(4, SendSafeApiData), METHOD(70, SendAsymmetricPublicKey),
+#if AE_SUPPORT_REGISTRATION
+#  define AE_REGISTRATION_ENTER_METHOD METHOD(5, EnterRegistration),
+#else
+#  define AE_REGISTRATION_ENTER_METHOD
+#endif
+  API_LIST(AE_REGISTRATION_ENTER_METHOD METHOD(69, SendRecoveredClientState), METHOD(3, SendSafeApiDataMulti), METHOD(4, SendSafeApiData), METHOD(70, SendAsymmetricPublicKey),
            METHOD(67, SendPowParams), METHOD(66, SendRegistrationDirect),
            METHOD(68, SendResolvedServers), METHOD(46, SendCurrentTimeUtc),
            METHOD(47, SendMyIpInfo))
+#undef AE_REGISTRATION_ENTER_METHOD
 
   ClientApiSafe& client_api_safe() { return client_safe_api_; }
 
  private:
+  void ParseSafeApiData(SubApi<ClientApiSafe> sub_api,
+                        std::optional<std::int16_t> back_id);
   IDecryptProvider* decrypt_provider_;
   ClientApiSafe client_safe_api_;
+  Event<void(RecoveryResult const&)> recovered_client_state_event_;
+#if AE_SUPPORT_REGISTRATION
+  ClientRegApiSafe client_reg_safe_api_;
+#endif
 };
 }  // namespace ae
 

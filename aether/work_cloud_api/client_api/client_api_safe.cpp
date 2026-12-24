@@ -24,8 +24,178 @@
 
 namespace ae {
 
+void ClientApiSafe::ProbeReport(ae::ProbeReport report) {
+  work_reply_event_.Emit(work_reply::ProbeReport{std::move(report)});
+}
+
+void ClientApiSafe::SendAddToAccessGroupResult(Uid group_id, Uid uid, bool ok) {
+  work_reply_event_.Emit(work_reply::SendAddToAccessGroupResult{std::move(group_id), std::move(uid), std::move(ok)});
+}
+
+void ClientApiSafe::SendRemoveFromAccessGroupResult(Uid group_id, Uid uid, bool ok) {
+  work_reply_event_.Emit(work_reply::SendRemoveFromAccessGroupResult{std::move(group_id), std::move(uid), std::move(ok)});
+}
+
+void ClientApiSafe::SendAccessGroupsOfClient(Uid uid, std::vector<Uid> group_ids) {
+  work_reply_event_.Emit(work_reply::SendAccessGroupsOfClient{std::move(uid), std::move(group_ids)});
+}
+
+void ClientApiSafe::SendAccessGroup(WorkAccessGroup group) {
+  work_reply_event_.Emit(work_reply::SendAccessGroup{std::move(group)});
+}
+
+void ClientApiSafe::SendClientActivity(Uid uid, std::vector<ClientActivity> activities) {
+  work_reply_event_.Emit(work_reply::SendClientActivity{std::move(uid), std::move(activities)});
+}
+
+void ClientApiSafe::SendClientLogs(Uid uid, std::vector<ClientLogEntry> logs) {
+  work_reply_event_.Emit(work_reply::SendClientLogs{std::move(uid), std::move(logs)});
+}
+
+void ClientApiSafe::SendClientConnections(Uid uid, std::vector<ClientConnectionInfo> connections) {
+  work_reply_event_.Emit(work_reply::SendClientConnections{std::move(uid), std::move(connections)});
+}
+
+void ClientApiSafe::SendClientMessages(Uid uid, std::vector<MessageInfo> messages) {
+  work_reply_event_.Emit(work_reply::SendClientMessages{std::move(uid), std::move(messages)});
+}
+
+void ClientApiSafe::SendUap(Uid uid, Uap uap) {
+  work_reply_event_.Emit(work_reply::SendUap{std::move(uid), std::move(uap)});
+}
+
+void ClientApiSafe::SendWebRtcSession(Uid uid, WebRtcSession session) {
+  work_reply_event_.Emit(work_reply::SendWebRtcSession{std::move(uid), std::move(session)});
+}
+
+void ClientApiSafe::SendServers(std::vector<ServerDescriptorWithGeo> servers) {
+  work_reply_event_.Emit(work_reply::SendServers{std::move(servers)});
+}
+
+void ClientApiSafe::SendSelfDestructAck() {
+  work_reply_event_.Emit(work_reply::SendSelfDestructAck{});
+}
+
+void ClientApiSafe::SendOpenReceiveWindowAck() {
+  work_reply_event_.Emit(work_reply::SendOpenReceiveWindowAck{});
+}
+
+void ClientApiSafe::SendAlias(Uid alias) {
+  work_reply_event_.Emit(work_reply::SendAlias{std::move(alias)});
+}
+
+void ClientApiSafe::SendSetAliasAck() {
+  work_reply_event_.Emit(work_reply::SendSetAliasAck{});
+}
+
+void ClientApiSafe::SendAccessedClients(Uid uid, std::vector<Uid> clients) {
+  work_reply_event_.Emit(work_reply::SendAccessedClients{std::move(uid), std::move(clients)});
+}
+
+void ClientApiSafe::SendAccessCheckResult2(Uid uid1, Uid uid2, bool ok) {
+  work_reply_event_.Emit(work_reply::SendAccessCheckResult2{std::move(uid1), std::move(uid2), std::move(ok)});
+}
+
+void ClientApiSafe::SendAccessCheckAck(Uid uid) {
+  work_reply_event_.Emit(work_reply::SendAccessCheckAck{std::move(uid)});
+}
+
+void ClientApiSafe::SendNewAccessGroupId(Uid owner, Uid group_id) {
+  work_reply_event_.Emit(work_reply::SendNewAccessGroupId{std::move(owner), std::move(group_id)});
+}
+
+
+void ServerApiByUidClient::SendBalance(std::int64_t balance) {
+  reply_event_.Emit(target_uid_, Balance{balance});
+}
+
+void ServerApiByUidClient::SendSetParentAck() {
+  reply_event_.Emit(target_uid_, SetParentAck{});
+}
+
+void ServerApiByUidClient::SendBlockAck() {
+  reply_event_.Emit(target_uid_, BlockAck{});
+}
+
+void ServerApiByUidClient::SendCloudPosition(CloudConfig const& config) {
+  reply_event_.Emit(target_uid_, CloudPosition{config});
+}
+
+void ServerApiByUidClient::SendParent(Uid const& uid) {
+  reply_event_.Emit(target_uid_, Parent{uid});
+}
+
+void ServerApiByUidClient::SendBeneficiary(Uid const& uid) {
+  reply_event_.Emit(target_uid_, Beneficiary{uid});
+}
+
+void ServerApiByUidClient::SendSetBeneficiaryAck() {
+  reply_event_.Emit(target_uid_, SetBeneficiaryAck{});
+}
+
+void ServerApiByUidClient::SendBlockTime(std::int64_t time) {
+  reply_event_.Emit(target_uid_, BlockTime{time});
+}
+
+void ServerApiByUidClient::SendUnblockAck() {
+  reply_event_.Emit(target_uid_, UnblockAck{});
+}
+
+void ServerApiByUidClient::SendCreateTime(std::int64_t time) {
+  reply_event_.Emit(target_uid_, CreateTime{time});
+}
+
+void ServerApiByUidClient::SendOnlineTime(std::int64_t time) {
+  reply_event_.Emit(target_uid_, OnlineTime{time});
+}
+
+void ServerApiByUidClient::SendAddAccessGroupResult(Uid const& group_id, bool ok) {
+  reply_event_.Emit(target_uid_, AddAccessGroupResult{group_id, ok});
+}
+
+void ServerApiByUidClient::SendRemoveAccessGroupResult(Uid const& group_id, bool ok) {
+  reply_event_.Emit(target_uid_, RemoveAccessGroupResult{group_id, ok});
+}
+
+void ServerApiByUidClient::SendSetMsgQueueLimitAck() {
+  reply_event_.Emit(target_uid_, SetMsgQueueLimitAck{});
+}
+
+void ServerApiByUidClient::SendSetMsgTimeLimitAck() {
+  reply_event_.Emit(target_uid_, SetMsgTimeLimitAck{});
+}
+
+void ServerApiByUidClient::SendAddServersToCloudAck() {
+  reply_event_.Emit(target_uid_, AddServersToCloudAck{});
+}
+
+void ServerApiByUidClient::SendRemoveServersFromCloudAck() {
+  reply_event_.Emit(target_uid_, RemoveServersFromCloudAck{});
+}
+
+
+bool ServerApiByUidClient::Parse(Uid const& uid, ProtocolContext& context,
+                                 DataBuffer const& data) {
+  auto const previous_uid = target_uid_;
+  target_uid_ = uid;
+  auto parser = ApiParser{context, data};
+  auto const parsed = parser.Parse(*this);
+  target_uid_ = previous_uid;
+  return parsed;
+}
+
+void ClientApiSafe::ClientInteraction(Uid const& uid,
+                                      SubApi<ServerApiByUidClient> calls) {
+  if (!by_uid_.Parse(uid, server_context().protocol_context(),
+                     std::move(calls).buffer())) {
+    server_context().reader().Cancel();
+  }
+}
+
 ClientApiSafe::ClientApiSafe(EventSystem& event_system)
     : ping_ack_event{event_system},
+      by_uid_{event_system},
+      work_reply_event_{event_system},
       signed_uid_event_{event_system},
       send_message_event_{event_system},
       send_server_descriptor_event_{event_system},
@@ -55,16 +225,16 @@ void ClientApiSafe::SendClientTiming(Uid const& uid,
   client_timing_event_.Emit(uid, timing);
 }
 
-void ClientApiSafe::ChangeParent([[maybe_unused]] Uid const& uid) {
-  AETHER_TELED_DEBUG("ChangeParent");
+void ClientApiSafe::ChangeParent(Uid const& uid) {
+  work_reply_event_.Emit(work_reply::ChangeParent{uid});
 }
 
-void ClientApiSafe::ChangeAlias([[maybe_unused]] Uid const& uid) {
-  AETHER_TELED_DEBUG("ChangeAlias");
+void ClientApiSafe::ChangeAlias(Uid const& alias) {
+  work_reply_event_.Emit(work_reply::ChangeAlias{alias});
 }
 
-void ClientApiSafe::NewChildren([[maybe_unused]] std::vector<Uid> const& uids) {
-  AETHER_TELED_DEBUG("NewChildren");
+void ClientApiSafe::NewChildren(std::vector<Uid> const& uids) {
+  work_reply_event_.Emit(work_reply::NewChildren{uids});
 }
 
 void ClientApiSafe::SendMessages(std::vector<AeMessage> const& messages) {
@@ -98,6 +268,30 @@ void ClientApiSafe::SendClouds(
 
 void ClientApiSafe::RequestTelemetry() { request_telemetry_event_.Emit(); }
 
+void ClientApiSafe::ReceiveAccessGroups(std::vector<WorkAccessGroup> groups) {
+  work_reply_event_.Emit(work_reply::SendAccessGroups{std::move(groups)});
+}
+
+void ClientApiSafe::ReceiveAccessGroupForClient(Uid uid, std::vector<Uid> groups) {
+  work_reply_event_.Emit(work_reply::SendAccessGroupForClient{uid, std::move(groups)});
+}
+
+void ClientApiSafe::ReceiveAddItemsToAccessGroup(Uid id, std::vector<Uid> groups) {
+  work_reply_event_.Emit(work_reply::AddItemsToAccessGroup{id, std::move(groups)});
+}
+
+void ClientApiSafe::ReceiveRemoveItemsFromAccessGroup(Uid id, std::vector<Uid> groups) {
+  work_reply_event_.Emit(work_reply::RemoveItemsFromAccessGroup{id, std::move(groups)});
+}
+
+void ClientApiSafe::ReceiveAddAccessGroupsToClient(Uid uid, std::vector<Uid> groups) {
+  work_reply_event_.Emit(work_reply::AddAccessGroupsToClient{uid, std::move(groups)});
+}
+
+void ClientApiSafe::ReceiveRemoveAccessGroupsFromClient(Uid uid, std::vector<Uid> groups) {
+  work_reply_event_.Emit(work_reply::RemoveAccessGroupsFromClient{uid, std::move(groups)});
+}
+
 void ClientApiSafe::SendAccessGroups(
     [[maybe_unused]] std::vector<AccessGroup> const& access_group) {
   AETHER_TELED_DEBUG("SendAccessGroups");
@@ -127,14 +321,11 @@ void ClientApiSafe::RemoveAccessGroupsFromClient(
     [[maybe_unused]] std::vector<std::uint64_t> const& groups) {
   AETHER_TELED_DEBUG("RemoveAccessGroupsFromClient");
 }
-void ClientApiSafe::SendAllAccessedClients(
-    [[maybe_unused]] Uid const& uid,
-    [[maybe_unused]] std::vector<Uid> const& accessed_clients) {
-  AETHER_TELED_DEBUG("SendAllAccessedClients");
+void ClientApiSafe::SendAllAccessedClients(Uid const& uid, std::vector<Uid> const& clients) {
+  work_reply_event_.Emit(work_reply::SendAllAccessedClients{uid, clients});
 }
-void ClientApiSafe::SendAccessCheckResults(
-    [[maybe_unused]] std::vector<AccessCheckResult> const& results) {
-  AETHER_TELED_DEBUG("SendAccessCheckResults");
+void ClientApiSafe::SendAccessCheckResults(std::vector<AccessCheckResult> const& results) {
+  work_reply_event_.Emit(work_reply::SendAccessCheckResults{results});
 }
 
 void ClientApiSafe::SendMessage(AeMessage const& msg) {

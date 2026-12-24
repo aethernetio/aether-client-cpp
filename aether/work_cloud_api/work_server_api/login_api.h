@@ -31,11 +31,16 @@ class LoginApi : public DeclareApi<LoginApi> {
 
   void LoginByUid(Uid const& uid, SubApi<AuthorizedApi> sub_api);
   void LoginByAlias(Uid const& alias, SubApi<AuthorizedApi> sub_api);
+  void LoginByUidMulti(Uid const& uid, std::int16_t back_id,
+                       SubApi<AuthorizedApi> calls);
+  void LoginByAliasMulti(Uid const& alias, std::int16_t back_id,
+                         SubApi<AuthorizedApi> calls);
   void GetTimeUtc();
   void GetMyIp();
 
   API_LIST(METHOD(3, GetTimeUtc), METHOD(4, LoginByUid),
-           METHOD(5, LoginByAlias), METHOD(6, GetMyIp))
+           METHOD(5, LoginByAlias), METHOD(6, GetMyIp),
+           METHOD(7, LoginByUidMulti), METHOD(8, LoginByAliasMulti))
 
   AuthorizedApi& authorized_api() { return auth_api_; }
 

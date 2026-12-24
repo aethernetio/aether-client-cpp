@@ -61,6 +61,12 @@ class ServerRegistrationApi : public DeclareApi<ServerRegistrationApi> {
  public:
   explicit ServerRegistrationApi(IEncryptProvider& encrypt_provider);
 
+  void Registration(std::string const& salt, std::string const& suffix,
+                    std::vector<std::uint32_t> const& passwords,
+                    Uid const& parent, SubApi<GlobalRegServerApi> calls);
+  void Recovery(Uid const& uid, Key const& old_master_key,
+                Key const& new_master_key);
+
   void RegistrationDirect(std::string const& salt,
                           std::string const& password_suffix,
                           std::vector<std::uint32_t> const& passwords,
@@ -72,8 +78,13 @@ class ServerRegistrationApi : public DeclareApi<ServerRegistrationApi> {
 
   void SetReturnKey(Key const& key);
 
-  API_LIST(METHOD(4, RequestProofOfWorkData), METHOD(5, ResolveServers),
-           METHOD(6, SetReturnKey), METHOD(7, RegistrationDirect))
+  API_LIST(METHOD(3, Registration), METHOD(4, RequestProofOfWorkData), METHOD(5, ResolveServers),
+           METHOD(6, SetReturnKey), METHOD(7, RegistrationDirect),
+           METHOD(8, Recovery))
+
+ private:
+  IEncryptProvider* global_encrypt_;
+  GlobalRegServerApi global_api_;
 
 };
 #endif  // AE_SUPPORT_REGISTRATION

@@ -46,6 +46,11 @@ public:
                             IDecryptProvider& global_decrypt_provider);
 
   void Enter(SubApi<ClientRegApiSafe> sub_api);
+  void EnterRegistration(SubApi<ClientRegApiSafe> stream);
+  void SendRecoveredClientState(RecoveryResult result);
+  auto const& recovered_client_state_event() const {
+    return recovered_client_state_event_;
+  }
   void EnterGlobal(SubApi<GlobalRegClientApi> sub_api);
 
   Event<void(SignedKey)> server_pub_key_event;
@@ -59,6 +64,7 @@ public:
   void SendResolvedServers(std::vector<ServerDescriptor> servers);
 
   API_LIST(METHOD(3, Enter), METHOD(4, EnterGlobal),
+           METHOD(5, EnterRegistration), METHOD(69, SendRecoveredClientState),
            METHOD(70, SendAsymmetricPublicKey), METHOD(67, SendPowParams),
            METHOD(66, SendRegistrationDirectResult), METHOD(68, SendResolvedServers))
 
@@ -66,6 +72,7 @@ public:
   IDecryptProvider* root_decrypt_provider_;
   IDecryptProvider* global_decrypt_provider_;
 
+  Event<void(RecoveryResult const&)> recovered_client_state_event_;
   ClientRegApiSafe client_reg_api_;
   GlobalRegClientApi global_reg_client_api_;
 };
