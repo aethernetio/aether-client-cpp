@@ -109,7 +109,8 @@ bool Wait(Predicate predicate, Update update,
   auto until = Clock::now() + timeout;
   while (!predicate() && Clock::now() < until) {
     update();
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    // A 1 ms sleep can suspend this loop for a full Windows timer tick.
+    std::this_thread::yield();
   }
   return predicate();
 }
@@ -444,9 +445,10 @@ void MixedDelivery(unsigned delay_ms, unsigned loss_every) {
     a->streams().Find(13)->Write(Payload(3, sequence, 96));
 #  endif
     // Let writes/credits progress instead of overflowing fixed action pools.
-    for (unsigned tick = 0; tick < 4; ++tick) {
+    auto const next_write = Clock::now() + std::chrono::milliseconds{4};
+    while (Clock::now() < next_write) {
       update();
-      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      std::this_thread::yield();
     }
   }
   auto const delivered = Wait(
@@ -767,21 +769,23 @@ void test_AdaptivePoliciesControlActualPacketsOnSharedUdpRoute() {
         TEST_ASSERT_TRUE(data == DataBuffer(64, 62));
         ++relaxed_received;
       });
-  // Establish a tight bound before adding delay. An 8 ms round trip in
-  // each direction alone cannot prove that a 3 ms deadline has passed.
+  // Calibrate on the undelayed path first. The peer polls at up to 10 ms
+  // intervals, so allow for both polling and host timer resolution.
+  auto* receiver = b->streams().Find(61);
   TEST_ASSERT_TRUE(Wait(
       [&] {
-        auto estimate = b->streams().Find(61)->peer_clock_estimate();
-        return estimate && estimate->uncertainty < std::chrono::milliseconds{2};
+        auto estimate = receiver->peer_clock_estimate();
+        return estimate && estimate->uncertainty < std::chrono::milliseconds{30};
       },
       update));
-  proxy.SetDelay(8);
+  // Even at the edge of the clock interval, 80 ms exceeds the 3 ms deadline.
+  proxy.SetDelay(80);
   a->streams().Find(61)->Write(DataBuffer(64, 61));
   a->streams().Find(62)->Write(DataBuffer(64, 62));
   TEST_ASSERT_TRUE(Wait([&] { return relaxed_received == 1; }, update));
   auto until = Clock::now() + std::chrono::milliseconds{100};
   TEST_ASSERT_TRUE(Wait([&] { return Clock::now() >= until; }, update));
-  // The same route takes at least 8 ms one way: the 3 ms message expires,
+  // The same route takes at least 80 ms one way: the 3 ms message expires,
   // while the sibling with its own 250 ms policy reaches the application.
   TEST_ASSERT_EQUAL_UINT(0, strict_received);
   TEST_ASSERT_EQUAL_UINT(1, relaxed_received);

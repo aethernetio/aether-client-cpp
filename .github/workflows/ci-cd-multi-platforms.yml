@@ -108,9 +108,17 @@ jobs:
         run: cmake --build build --config Release --parallel ${{ matrix.config.jobs_count }}
 
       - name: Test
+        id: tests
         # Execute tests defined by the CMake configuration. Note that --build-config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
         # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
         run: ctest --test-dir build --build-config Release --output-on-failure --parallel
+
+      - name: Capture macOS crash backtrace
+        if: failure() && runner.os == 'macOS' && steps.tests.outcome == 'failure'
+        run: |
+          if grep -q 'test-api-protocol-ping-push-ack' build/Testing/Temporary/LastTestsFailed.log; then
+            lldb --batch -o run -k 'thread backtrace all' build/tests/run/test-api-protocol-ping-push-ack
+          fi
 
       - name: Upload
         uses: actions/upload-artifact@v4

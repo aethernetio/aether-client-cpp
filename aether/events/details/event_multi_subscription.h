@@ -151,8 +151,12 @@ class MultiSubscriptionObject {
  *
  * This compatibility specialization may allocate when registrations are added.
  */
+template <typename T>
+using DynamicSubscriptionVector = std::vector<T>;
+
 template <EventSystemConcept Es>
-using MultiSubscriptionObjectDyn = MultiSubscriptionObject<Es, std::vector>;
+using MultiSubscriptionObjectDyn =
+    MultiSubscriptionObject<Es, DynamicSubscriptionVector>;
 
 namespace events_multi_subscription_internal {
 template <std::size_t Capacity>
