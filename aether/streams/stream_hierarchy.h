@@ -5,6 +5,9 @@
 #if AE_ENABLE_STREAM_HIERARCHY
 #  include <memory>
 #  include <vector>
+#  if AE_SUPPORT_ADAPTIVE_DATAGRAM
+#    include "aether/adaptive_datagram/adaptive_datagram_stream.h"
+#  endif
 #  include "aether/client_messages/p2p_message_stream.h"
 #  include "aether/streams/stream_definition.h"
 namespace ae {
@@ -27,6 +30,9 @@ class HierarchicalStream final : public ByteIStream {
   OutDataEvent const& out_data_event() override;
   void Restream() override;
   std::array<TransportStatistics, kPeerRouteCount> statistics() const;
+#  if AE_SUPPORT_ADAPTIVE_DATAGRAM
+  std::optional<adaptive_datagram::PeerClockEstimate> peer_clock_estimate() const;
+#  endif
 
  private:
   friend class StreamHierarchy;

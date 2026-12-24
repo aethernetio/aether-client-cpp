@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <system_error>
 #include "aether/client_messages/p2p_message_stream.h"
+#include "aether/errors.h"
 #if defined(_WIN32)
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -295,7 +296,7 @@ TelemetryKeeperSession::TelemetryKeeperSession(AeContext const& context,
                                                Ptr<Client> const& client,
                                                TelemetryKeeperStore& store) {
   if (!client) {
-    throw std::invalid_argument("Telemetry keeper requires a loaded client");
+    Raise<std::invalid_argument>("Telemetry keeper requires a loaded client");
   }
   impl_ = std::make_shared<Impl>(context, client, store);
   impl_->Start();

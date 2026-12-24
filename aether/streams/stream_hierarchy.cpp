@@ -195,6 +195,16 @@ ByteIStream::OutDataEvent const& HierarchicalStream::out_data_event() {
   return stream_->out_data_event();
 }
 void HierarchicalStream::Restream() { stream_->Restream(); }
+#if AE_SUPPORT_ADAPTIVE_DATAGRAM
+std::optional<adaptive_datagram::PeerClockEstimate>
+HierarchicalStream::peer_clock_estimate() const {
+  if (!stream_hierarchy_internal::HasLayer(layers_, StreamLayer::kAdaptive)) {
+    return std::nullopt;
+  }
+  return static_cast<P2pAdaptiveDatagramStream const*>(transport_.get())
+      ->peer_clock_estimate();
+}
+#endif
 std::array<TransportStatistics, kPeerRouteCount>
 HierarchicalStream::statistics() const {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM

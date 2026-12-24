@@ -414,25 +414,26 @@ void test_AutoClockPreservesTightBoundAcrossQueueingAndRelearnsAfterClockStep() 
       pair.FirstNow().time_since_epoch()).count();
   std::uint64_t post_step_token{};
   bool matched_reply{};
-  MultiSubscription trace;
-  trace += pair.second_udp.out_data_event().Subscribe([&](DataBuffer wire) {
-    auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
-    MessageId method{};
-    adaptive_datagram::ClockProbe probe;
-    if (!post_step_token && !ar.Load(method).IsErr() && method == 6 &&
-        !ar.Load(probe).IsErr() && probe.sent_at_us > static_cast<std::uint64_t>(step_us)) {
-      post_step_token = probe.token;
-    }
-  });
-  trace += pair.first_udp.out_data_event().Subscribe([&](DataBuffer wire) {
-    auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
-    MessageId method{};
-    adaptive_datagram::ClockReply reply;
-    if (post_step_token && !ar.Load(method).IsErr() && method == kClockReplyMethod &&
-        !ar.Load(reply).IsErr() && reply.probe.token == post_step_token) {
-      matched_reply = true;
-    }
-  });
+  Subscription probes = pair.second_udp.out_data_event().Subscribe(
+      [&](DataBuffer wire) {
+          auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
+          MessageId method{};
+          adaptive_datagram::ClockProbe probe;
+          if (!post_step_token && !ar.Load(method).IsErr() && method == 6 &&
+              !ar.Load(probe).IsErr() && probe.sent_at_us > static_cast<std::uint64_t>(step_us)) {
+            post_step_token = probe.token;
+          }
+        });
+  Subscription responses = pair.first_udp.out_data_event().Subscribe(
+      [&](DataBuffer wire) {
+          auto ar = seri::BinaryArchive<MessageBuffer>{MessageBuffer{wire}, wire.size()};
+          MessageId method{};
+          adaptive_datagram::ClockReply reply;
+          if (post_step_token && !ar.Load(method).IsErr() && method == kClockReplyMethod &&
+              !ar.Load(reply).IsErr() && reply.probe.token == post_step_token) {
+            matched_reply = true;
+          }
+        });
   for (unsigned i = 0; i < 5500 && !matched_reply; ++i) {
     pair.Run(1);
   }

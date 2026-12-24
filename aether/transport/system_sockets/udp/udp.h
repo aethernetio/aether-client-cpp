@@ -103,8 +103,16 @@ class SendAction final : public PacketSendAction {
 
   void Stop() noexcept override {
     is_done_ = true;
-    ae_context_.scheduler().Cancel(set_status_);
+    terminal_.reset();
     WriteAction::SetStatus(WriteAction::Status::kStop);
+  }
+
+  void TryEmitDeferredTerminal() noexcept override {
+    if (terminal_) {
+      auto const status = *terminal_;
+      terminal_.reset();
+      WriteAction::SetStatus(status);
+    }
   }
 
   bool is_done() const override { return is_done_; }
@@ -120,8 +128,8 @@ class SendAction final : public PacketSendAction {
  protected:
   void SetStatus(WriteAction::Status status) noexcept override {
     is_done_ = true;
-    ae_context_.scheduler().Task(
-        set_status_, [&, status]() { WriteAction::SetStatus(status); });
+    // PacketQueueManager publishes this status after releasing its lock.
+    terminal_ = status;
   }
 
  private:
@@ -131,7 +139,7 @@ class SendAction final : public PacketSendAction {
   bool reenqueue_ = false;
   bool is_done_ = false;
   typename ConcurrentSendTraits<Socket>::Handle concurrent_send_{};
-  TaskSubscription set_status_;
+  std::optional<WriteAction::Status> terminal_;
 };
 
 class UdpBase : public ByteIStream {
