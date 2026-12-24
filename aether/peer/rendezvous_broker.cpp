@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/peer/rendezvous_broker.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P && AE_SUPPORT_HOLE_PUNCH
 #  include <algorithm>
 #  include <array>
@@ -19,7 +20,7 @@ bool Same(AddressPort const& a, AddressPort const& b) {
 std::array<std::uint8_t, 32> NewKey() {
   Key key;
   if (!CryptoSyncKeygen(key)) {
-    throw std::runtime_error("Rendezvous key generation failed");
+    Raise<std::runtime_error>("Rendezvous key generation failed");
   }
   std::array<std::uint8_t, 32> result{};
   std::copy_n(key.Data(), result.size(), result.begin());

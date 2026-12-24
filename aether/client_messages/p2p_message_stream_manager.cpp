@@ -15,6 +15,7 @@
  */
 
 #include "aether/client_messages/p2p_message_stream_manager.h"
+#include "aether/errors.h"
 
 #include <algorithm>
 #include <cassert>
@@ -59,7 +60,7 @@ P2pPortHandle P2pMessageStreamManager::CreatePort(Uid const& destination,
                                                   PeerService service) {
   auto [port, is_new] = GetOrCreatePort(destination, stream, service);
   if (port->service() != service) {
-    throw std::invalid_argument("Stream ID is bound to another service");
+    Raise<std::invalid_argument>("Stream ID is bound to another service");
   }
   return P2pPortHandle{std::move(port)};
 }

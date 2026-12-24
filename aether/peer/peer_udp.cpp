@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/config.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P
 #  ifdef _WIN32
 #    ifndef WIN32_LEAN_AND_MEAN
@@ -43,7 +44,7 @@ void Initialize() {
     return WSAStartup(MAKEWORD(2, 2), &data) == 0;
   }();
   if (!initialized) {
-    throw std::runtime_error("Peer Winsock startup failed");
+    Raise<std::runtime_error>("Peer Winsock startup failed");
   }
 }
 #  else
@@ -167,7 +168,7 @@ std::vector<PeerInterface> PeerUdp::ActiveInterfaces() {
     return {};
   }
   if (status != NO_ERROR) {
-    throw std::runtime_error("Cannot enumerate peer interfaces");
+    Raise<std::runtime_error>("Cannot enumerate peer interfaces");
   }
   for (auto* adapter = adapters; adapter; adapter = adapter->Next) {
     if (adapter->OperStatus != IfOperStatusUp) {
@@ -188,7 +189,7 @@ std::vector<PeerInterface> PeerUdp::ActiveInterfaces() {
 #  else
   ifaddrs* interfaces{};
   if (getifaddrs(&interfaces) != 0) {
-    throw std::runtime_error("Cannot enumerate peer interfaces");
+    Raise<std::runtime_error>("Cannot enumerate peer interfaces");
   }
   for (auto* item = interfaces; item; item = item->ifa_next) {
     if (item->ifa_addr && item->ifa_addr->sa_family == AF_INET &&
@@ -223,22 +224,22 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
       interface_index_{interface_index} {
 #  if !AE_SUPPORT_LAN
   if (discovery) {
-    throw std::invalid_argument("LAN is disabled in this build");
+    Raise<std::invalid_argument>("LAN is disabled in this build");
   }
 #  endif
 
   peer_native_socket_internal::Initialize();
   if (local_.Index() != AddrVersion::kIpV4) {
-    throw std::invalid_argument("Peer socket requires IPv4");
+    Raise<std::invalid_argument>("Peer socket requires IPv4");
   }
   impl_->socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (impl_->socket == peer_native_socket_internal::kInvalid) {
-    throw std::runtime_error("Cannot create peer UDP socket");
+    Raise<std::runtime_error>("Cannot create peer UDP socket");
   }
   interface_pinned_ = peer_native_socket_internal::PinInterface(
       impl_->socket, interface_index, true);
   if (require_pin && !interface_pinned_) {
-    throw std::runtime_error(
+    Raise<std::runtime_error>(
         "Cannot select UDP interface for an overlapping address");
   }
   auto set = [&](int level, int option, auto const& value) {
@@ -257,7 +258,7 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
     bool const enabled = false;
 #  endif
     if (!enabled) {
-      throw std::runtime_error(
+      Raise<std::runtime_error>(
           "Cannot disable IPv4 fragmentation for peer UDP");
     }
   }
@@ -276,18 +277,23 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
       AE_SOCKET_SEND_BUFFER_BYTES, discovery ? 512 * 1024 : kPeerSendBufferBytes);
   if (!set(SOL_SOCKET, SO_SNDBUF, send_buffer) &&
       !set(SOL_SOCKET, SO_SNDBUF, AE_SOCKET_SEND_BUFFER_BYTES)) {
-    throw std::runtime_error("Cannot set peer send buffer");
+    Raise<std::runtime_error>("Cannot set peer send buffer");
   }
 #  if AE_SUPPORT_LAN
   int one = 1;
   if (discovery && !set(SOL_SOCKET, SO_REUSEADDR, one)) {
-    throw std::runtime_error("Cannot share discovery socket");
+    Raise<std::runtime_error>("Cannot share discovery socket");
+  }
+#  endif
+#  if defined(__APPLE__) && AE_SUPPORT_LAN
+  if (discovery && !set(SOL_SOCKET, SO_REUSEPORT, one)) {
+    Raise<std::runtime_error>("Cannot share discovery port");
   }
 #  endif
   auto address = peer_native_socket_internal::ToNative({local_, port});
   if (bind(impl_->socket, reinterpret_cast<sockaddr*>(&address),
            sizeof address) != 0) {
-    throw std::runtime_error("Cannot bind peer UDP socket");
+    Raise<std::runtime_error>("Cannot bind peer UDP socket");
   }
 #  ifdef __ANDROID__
   constexpr bool trace_buffer = true;
@@ -317,7 +323,7 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
 #  endif
   }
   if (!peer_native_socket_internal::NonBlocking(impl_->socket)) {
-    throw std::runtime_error("Cannot make peer socket nonblocking");
+    Raise<std::runtime_error>("Cannot make peer socket nonblocking");
   }
 #  if AE_SUPPORT_LAN
   unsigned char ttl = 1;
@@ -350,12 +356,14 @@ PeerUdp::PeerUdp(Address local, std::uint16_t port, bool discovery,
 #    endif
     }
     if (!joined) {
-      throw std::runtime_error("Cannot join LAN discovery group");
+      Raise<std::runtime_error>("Cannot join LAN discovery group");
     }
   } else {
     if (interface_index_) {
 #    ifdef _WIN32
       auto iface = htonl(interface_index_);
+#    elif defined(__APPLE__)
+      auto iface = peer_native_socket_internal::NativeAddress(local_);
 #    else
       ip_mreqn iface{};
       iface.imr_ifindex = static_cast<int>(interface_index_);
@@ -461,7 +469,7 @@ std::uint16_t PeerUdp::port() const {
 #  endif
   if (getsockname(impl_->socket, reinterpret_cast<sockaddr*>(&address),
                   &length) != 0) {
-    throw std::runtime_error("Cannot query peer UDP port");
+    Raise<std::runtime_error>("Cannot query peer UDP port");
   }
   return ntohs(address.sin_port);
 }

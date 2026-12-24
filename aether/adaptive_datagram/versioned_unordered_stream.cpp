@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/adaptive_datagram/versioned_unordered_stream.h"
+#include "aether/errors.h"
 
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
 #  include <algorithm>
@@ -170,7 +171,7 @@ struct VersionedUnorderedStream::Impl : std::enable_shared_from_this<Impl> {
         config.retry_delay_multiplier == 0 || config.max_keys == 0 ||
         config.max_buffered_bytes < config.max_value_bytes ||
         config.max_value_bytes > std::numeric_limits<std::uint32_t>::max()) {
-      throw std::invalid_argument(
+      Raise<std::invalid_argument>(
           "Invalid VersionedUnorderedStream configuration");
     }
     auto self = std::make_shared<Impl>(context, config, std::move(clock));

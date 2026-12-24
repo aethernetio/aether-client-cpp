@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/peer/rendezvous_client.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P && AE_SUPPORT_HOLE_PUNCH
 #  include <algorithm>
 #  include <chrono>
@@ -28,7 +29,7 @@ struct RendezvousClient::Impl : std::enable_shared_from_this<Impl> {
        ByteIStream& stream)
       : context{c}, transport{p}, settings{s}, signaling{stream} {
     if (!settings.rendezvous) {
-      throw std::invalid_argument("Missing rendezvous settings");
+      Raise<std::invalid_argument>("Missing rendezvous settings");
     }
   }
   void Start() {

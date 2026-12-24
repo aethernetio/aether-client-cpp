@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/adaptive_datagram/repeat_datagram_stream.h"
+#include "aether/errors.h"
 
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
 #  include <algorithm>
@@ -49,7 +50,7 @@ struct RepeatDatagramStream::Impl : std::enable_shared_from_this<Impl> {
       RepeatDatagramConfig config, AdaptiveDatagramStream::Clock clock) {
     if (!lower || config.max_attempts == 0 ||
         config.max_attempts > kMaxAttempts || config.latency_target == Duration{}) {
-      throw std::invalid_argument("Invalid RepeatDatagramStream configuration");
+      Raise<std::invalid_argument>("Invalid RepeatDatagramStream configuration");
     }
     auto self = std::make_shared<Impl>(context, config, std::move(clock));
     self->transport = lower;

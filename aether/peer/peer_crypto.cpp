@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/peer/peer_crypto.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P
 #  include <algorithm>
 #  include <cstring>
@@ -23,7 +24,7 @@ void Initialize() {
   static bool const initialized = hydro_init() == 0;
 #  endif
   if (!initialized) {
-    throw std::runtime_error("Crypto initialization failed");
+    Raise<std::runtime_error>("Crypto initialization failed");
   }
 }
 void Erase(void* data, std::size_t size) {
@@ -71,19 +72,19 @@ Sign SignPeerBytes(Key const& private_key,
   peer_crypto_internal::Initialize();
 #  if AE_SIGNATURE == AE_ED25519
   if (private_key.Index() != CryptoKeyType::kSodiumSignPrivate) {
-    throw std::invalid_argument("Wrong peer signing key");
+    Raise<std::invalid_argument>("Wrong peer signing key");
   }
   SignSodium signature;
   crypto_sign_detached(signature.signature.data(), nullptr, bytes.data(),
                        bytes.size(), private_key.Data());
 #  else
   if (private_key.Index() != CryptoKeyType::kHydrogenSignPrivate) {
-    throw std::invalid_argument("Wrong peer signing key");
+    Raise<std::invalid_argument>("Wrong peer signing key");
   }
   SignHydrogen signature;
   if (hydro_sign_create(signature.signature.data(), bytes.data(), bytes.size(),
                         HYDRO_CONTEXT, private_key.Data()) != 0) {
-    throw std::runtime_error("Peer signing failed");
+    Raise<std::runtime_error>("Peer signing failed");
   }
 #  endif
   return Sign{signature};
@@ -132,7 +133,7 @@ DataBuffer PeerHash(std::span<std::uint8_t const> bytes) {
 #  else
   if (hydro_hash_hash(hash.data(), hash.size(), bytes.data(), bytes.size(),
                       "aepeer01", nullptr) != 0) {
-    throw std::runtime_error("Peer transcript hash failed");
+    Raise<std::runtime_error>("Peer transcript hash failed");
   }
 #  endif
   return hash;

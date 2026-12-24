@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/client.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P
 #  include <algorithm>
 #  include <cstring>
@@ -16,12 +17,12 @@ namespace ae {
 void Client::ConfigurePeer(PeerSettings settings) {
   if (settings.app_id.empty() || settings.services.size() > 32 ||
       settings.direct_peers.size() > 32 || settings.discovery_port == 0) {
-    throw std::invalid_argument("Invalid peer configuration");
+    Raise<std::invalid_argument>("Invalid peer configuration");
   }
   for (auto const& peer : settings.direct_peers) {
     if (peer.uid.empty() || peer.endpoint.port == 0 ||
         peer.endpoint.address.Index() != AddrVersion::kIpV4) {
-      throw std::invalid_argument(
+      Raise<std::invalid_argument>(
           "Direct peer requires a UID and an IPv4 endpoint");
     }
   }
@@ -32,18 +33,18 @@ void Client::ConfigurePeer(PeerSettings settings) {
        (!settings.rendezvous->DiscoverEndpoint() &&
         !ValidRendezvousEndpoint(settings.rendezvous->endpoint)) ||
        (!settings.rendezvous->standard && !settings.rendezvous->dual_socket))) {
-    throw std::invalid_argument("Invalid rendezvous configuration");
+    Raise<std::invalid_argument>("Invalid rendezvous configuration");
   }
 #  endif
 
 #  if !AE_SUPPORT_DIRECT_IP
   if (!settings.direct_peers.empty()) {
-    throw std::invalid_argument("Direct IP is disabled in this build");
+    Raise<std::invalid_argument>("Direct IP is disabled in this build");
   }
 #  endif
 #  if !AE_SUPPORT_HOLE_PUNCH
   if (settings.rendezvous) {
-    throw std::invalid_argument("Hole punching is disabled in this build");
+    Raise<std::invalid_argument>("Hole punching is disabled in this build");
   }
 #  endif
   peer_identity_task_.Reset();

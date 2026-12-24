@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/config.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_RAW_BALANCER
 #include "aether/client_messages/raw_resource.h"
 #include <algorithm>
@@ -52,12 +53,12 @@ RawResource::RawResource(RawResourceConfig config)
       !config.flight_packets || !config.min_rate || config.min_rate > rate_ ||
       rate_ > config.max_rate || !config.target_extra_rtt_us ||
       !config.receipt_timeout_us || !config.queue_lifetime_us) {
-    throw std::invalid_argument("Invalid Raw resource bounds");
+    Raise<std::invalid_argument>("Invalid Raw resource bounds");
   }
 }
 unsigned RawResource::Open(SendPriority priority, unsigned weight) {
   if (weight == 0 || weight > 16) {
-    throw std::invalid_argument("Invalid Raw flow weight");
+    Raise<std::invalid_argument>("Invalid Raw flow weight");
   }
   unsigned rank = static_cast<unsigned>(priority);
   unsigned share = rank < 64 ? 8u : rank < 128 ? 4u : rank < 255 ? 2u : 1u;
@@ -67,7 +68,7 @@ unsigned RawResource::Open(SendPriority priority, unsigned weight) {
       return i;
     }
   }
-  throw std::length_error("Raw resource flow slots exhausted");
+  Raise<std::length_error>("Raw resource flow slots exhausted");
 }
 void RawResource::Close(unsigned flow) {
   flows_.at(flow) = {};

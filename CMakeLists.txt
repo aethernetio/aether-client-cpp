@@ -292,6 +292,17 @@ target_compile_definitions(${TARGET_NAME} PUBLIC
   AE_SUPPORT_ADAPTIVE_DATAGRAM=$<BOOL:${AE_SUPPORT_ADAPTIVE_DATAGRAM}>)
 # collect sources
 add_subdirectory(aether)
+
+if(WIN32)
+  # Windows SDK headers include <bcrypt.h> for CNG. Only proof_of_work.cpp
+  # needs the identically named password hashing header.
+  get_target_property(bcrypt_includes bcrypt INTERFACE_INCLUDE_DIRECTORIES)
+  list(FILTER bcrypt_includes EXCLUDE REGEX "^\\$<BUILD_INTERFACE:")
+  set_property(TARGET bcrypt PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+               "${bcrypt_includes}")
+  set_property(SOURCE aether/registration/proof_of_work.cpp APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${libbcrypt_SOURCE_DIR}")
+endif()
 if(WIN32)
   target_link_libraries(aether PRIVATE iphlpapi ws2_32)
 elseif(ANDROID)
