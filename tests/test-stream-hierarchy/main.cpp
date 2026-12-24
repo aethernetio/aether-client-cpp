@@ -170,6 +170,7 @@ class Proxy {
     });
   }
   bool impair{};
+  void SetDelay(unsigned delay_ms) { delay_ms_ = delay_ms; }
   unsigned dropped{};
   std::size_t max_datagram{};
 
@@ -448,14 +449,14 @@ void MixedDelivery(unsigned delay_ms, unsigned loss_every) {
       std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
   }
-  TEST_ASSERT_TRUE(Wait(
+  auto const delivered = Wait(
       [&] {
         return received[0] == 1 && received[2] == 1 &&
                (!loss_every
                     ? received[1] == 24 && (count == 3 || received[3] == 24)
                     : received[1] > 0 && (count == 3 || received[3] > 0));
       },
-      update));
+      update);
   if (loss_every) {
     TEST_ASSERT_TRUE(proxy.dropped > 0);
   }
@@ -465,6 +466,7 @@ void MixedDelivery(unsigned delay_ms, unsigned loss_every) {
       "adaptive=%u/24 dropped_records=%u max_udp=%u\n",
       delay_ms, loss_every, received[1], received[2], received[0], received[3],
       proxy.dropped, static_cast<unsigned>(proxy.max_datagram));
+  TEST_ASSERT_TRUE(delivered);
 }
 
 void test_MixedDeliveryWithoutLoss() { MixedDelivery(0, 0); }
@@ -739,7 +741,7 @@ void test_AdaptivePoliciesControlActualPacketsOnSharedUdpRoute() {
   a->ConfigureStreams({root});
   root.destination = a->uid();
   b->ConfigureStreams({root});
-  Proxy proxy{Loopback(*b), 8, 0};
+  Proxy proxy{Loopback(*b), 0, 0};
   auto update = [&] {
     proxy.Update();
     fixture.Update();
@@ -765,6 +767,15 @@ void test_AdaptivePoliciesControlActualPacketsOnSharedUdpRoute() {
         TEST_ASSERT_TRUE(data == DataBuffer(64, 62));
         ++relaxed_received;
       });
+  // Establish a tight bound before adding delay. An 8 ms round trip in
+  // each direction alone cannot prove that a 3 ms deadline has passed.
+  TEST_ASSERT_TRUE(Wait(
+      [&] {
+        auto estimate = b->streams().Find(61)->peer_clock_estimate();
+        return estimate && estimate->uncertainty < std::chrono::milliseconds{2};
+      },
+      update));
+  proxy.SetDelay(8);
   a->streams().Find(61)->Write(DataBuffer(64, 61));
   a->streams().Find(62)->Write(DataBuffer(64, 62));
   TEST_ASSERT_TRUE(Wait([&] { return relaxed_received == 1; }, update));

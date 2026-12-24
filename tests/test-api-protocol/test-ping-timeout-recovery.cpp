@@ -707,17 +707,19 @@ void test_LostAckAutomaticallyProbesBeforeQuarantineExpiry() {
   auto& h = *env;
   auto* server = FindServer(*h.connections, kServerA);
   auto* connection = server->client_connection();
-  auto const context =
-      PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, kServerA)
-          ->context_id();
+  auto const* initial =
+      PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, kServerA);
+  TEST_ASSERT_NOT_NULL(initial);
+  auto const context = initial->context_id();
   auto const writes = h.streams[kServerA]->write_count();
   h.ctx.Advance(std::chrono::milliseconds{1100});
   TEST_ASSERT_TRUE(server->quarantine());
   TEST_ASSERT_EQUAL_PTR(connection, server->client_connection());
   TEST_ASSERT_GREATER_THAN(writes, h.streams[kServerA]->write_count());
-  TEST_ASSERT_TRUE(context != PingCloudServersTestAccess::ClientPingPtr(
-                                  *h.ping_cloud, kServerA)
-                                  ->context_id());
+  auto const* next =
+      PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, kServerA);
+  TEST_ASSERT_NOT_NULL(next);
+  TEST_ASSERT_TRUE(context != next->context_id());
 }
 
 void test_TransportErrorAfterSoftQuarantineBlocksLateRecovery() {
