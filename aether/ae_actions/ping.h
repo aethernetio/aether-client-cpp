@@ -39,6 +39,7 @@ namespace ae {
 class Channel;
 class CloudServerConnection;
 class ClientApiSafe;
+class ClientServerConnection;
 
 class Ping {
  public:
@@ -66,6 +67,8 @@ class Ping {
   ResultEvent const& result_event() const;
 
   void Start(TimePoint current_time);
+  // Renew an unanswered cloud probe without extending its original deadline.
+  bool RetryCloudProbe(TimePoint current_time);
 
   bool IsPending() const noexcept { return state_ == RequestState::kPending; }
 
@@ -82,6 +85,7 @@ class Ping {
  private:
   friend struct PingTestAccess;
   void ArmResponse(AckEvent const&, TimePoint current_time);
+  void SendCloudProbe(ClientServerConnection& connection);
   void PingResponse(std::uint64_t request_id);
   void PingResponseImpl(std::uint64_t request_id);
   void PingResponseError(std::uint64_t request_id, std::int32_t error_code);
@@ -108,6 +112,7 @@ class Ping {
   std::uint64_t context_id_;
 
   TimePoint request_start_;
+  TimePoint request_deadline_;
   TimePoint pong_receive_time_;
   Subscription wait_result_sub_;
   TaskSubscription timeout_sub_;

@@ -49,7 +49,17 @@ struct SafeStreamConfig {
   // Zero retains the legacy unbounded write-action policy.
   std::size_t max_pending_writes{};
 
+  // Keep the ordered prefix across a temporary transport outage. At the
+  // retry limit, use the ACK timer for recovery instead of dropping writes.
+  bool preserve_on_retry_limit{false};
+
   std::size_t CheckedBufferCapacity() const;
+
+  // Use with P2pSafeStream(context, config, p2p_stream) without Adaptive.
+  // The latency budget sizes the buffer and ACK timers, not a deadline.
+  static SafeStreamConfig ForP2pTransport(
+      Duration latency_target, std::uint64_t max_rate_bytes_per_second,
+      std::size_t max_packet_size);
 
   // Prepare ACK timing and a bandwidth-delay window for an adaptive UDP
   // stream. The target is also the AdaptiveDatagramStream latency goal;

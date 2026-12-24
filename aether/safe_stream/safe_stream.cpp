@@ -25,9 +25,16 @@ namespace ae {
 SafeStreamConfig SafeStreamConfig::ForAdaptiveTransport(
     Duration latency_target, std::uint64_t max_rate_bytes_per_second,
     std::size_t max_packet_size) {
+  return ForP2pTransport(latency_target, max_rate_bytes_per_second,
+                         max_packet_size);
+}
+
+SafeStreamConfig SafeStreamConfig::ForP2pTransport(
+    Duration latency_target, std::uint64_t max_rate_bytes_per_second,
+    std::size_t max_packet_size) {
   if (latency_target <= Duration::zero() || max_rate_bytes_per_second == 0 ||
       max_packet_size == 0 || max_packet_size > kSafeStreamMaxWindow) {
-    Raise<std::invalid_argument>("Invalid adaptive SafeStream configuration");
+    Raise<std::invalid_argument>("Invalid SafeStream transport configuration");
   }
   // The delay target is one way. Allow a round trip of outstanding data and
   // keep the allocation bounded by the protocol's offset window.
@@ -62,6 +69,7 @@ SafeStreamConfig SafeStreamConfig::ForAdaptiveTransport(
 #else
       .max_pending_writes = std::max<std::size_t>(1, AE_EVENTS_MAX_COUNT / 8),
 #endif
+      .preserve_on_retry_limit = true,
   };
 }
 

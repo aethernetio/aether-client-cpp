@@ -665,6 +665,32 @@ void test_ExpiryWithoutPongDisconnectsOnce() {
   TEST_ASSERT_NULL(a->client_connection());
 }
 
+void test_UdpRetryPreservesDeadlineAndRejectsStaleAck() {
+  auto env = MakeEnv(false);
+  auto& h = *env;
+  auto* server = FindServer(*h.connections, kServerA);
+  auto* connection = server->client_connection();
+  TEST_ASSERT_NOT_NULL(connection);
+  auto& acks = connection->client_safe_api();
+  auto const start = h.ctx.test_now_;
+  Ping ping{h.ae_ctx, *server, std::chrono::seconds{1},
+            std::chrono::seconds{1}, std::chrono::seconds{5}};
+  ping.Start(start);
+  auto const old = ping.context_id();
+  acks.OnResponseFor(PackedSize{0});
+  acks.PingAck();
+  TEST_ASSERT_TRUE(ping.IsPending());
+  TEST_ASSERT_TRUE(ping.RetryCloudProbe(start + std::chrono::seconds{1}));
+  TEST_ASSERT_NOT_EQUAL(old, ping.context_id());
+  acks.OnResponseFor(PackedSize{old});
+  acks.PingAck();
+  h.ctx.Advance(std::chrono::milliseconds{1});
+  TEST_ASSERT_TRUE(ping.IsPending());
+  h.ctx.Advance(std::chrono::seconds{5});
+  TEST_ASSERT_TRUE(ping.IsAwaitingLateResponse());
+  TEST_ASSERT_FALSE(ping.RetryCloudProbe(h.ctx.test_now_));
+}
+
 void test_PeriodicProbeReplacesLostPingAndRejectsOldAck() {
   auto env = MakeEnv();
   TEST_ASSERT_NOT_NULL(env);
@@ -923,6 +949,7 @@ void test_SoftQuarantinePreservesConfirmedPresenceUntilDeadline() {
 
 int test_ping_timeout_recovery_run() {
   UNITY_BEGIN();
+  RUN_TEST(ae::test_ping_timeout_recovery::test_UdpRetryPreservesDeadlineAndRejectsStaleAck);
   RUN_TEST(test_SoftQuarantinePreservesConfirmedPresenceUntilDeadline);
   RUN_TEST(ae::test_ping_timeout_recovery::
                test_LatePongReselectionCannotCancelPeriodicResume);
