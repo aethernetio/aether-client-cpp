@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/client_messages/priority_send_queue.h"
+#include "aether/errors.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -347,11 +348,11 @@ unsigned PrioritySendQueue::OpenRawFlow(void const* owner,
                                         SendPriority priority,
                                         unsigned weight) {
   if (!impl_->raw || impl_->stopped) {
-    throw std::logic_error("Raw flow requires an explicit resource");
+    Raise<std::logic_error>("Raw flow requires an explicit resource");
   }
   if (!owner || std::find(impl_->owners.begin(), impl_->owners.end(), owner) !=
                     impl_->owners.end()) {
-    throw std::invalid_argument("Raw resource needs a unique flow owner");
+    Raise<std::invalid_argument>("Raw resource needs a unique flow owner");
   }
   auto flow = impl_->raw->Open(priority, weight);
   impl_->owners[flow] = owner;
@@ -391,7 +392,7 @@ WriteAction* PrioritySendQueue::EnqueueRaw(unsigned flow, void const* owner,
 }
 RawReceipt PrioritySendQueue::NextRawReceipt() const {
   if (!impl_->raw) {
-    throw std::logic_error("Receipt requires a Raw resource");
+    Raise<std::logic_error>("Receipt requires a Raw resource");
   }
   return {impl_->epoch, impl_->raw->next_sequence()};
 }

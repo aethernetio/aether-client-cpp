@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/streams/stream_hierarchy.h"
+#include "aether/errors.h"
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -28,7 +29,7 @@ std::vector<StreamLayer> ResolveLayers(StreamDefinition const& node) {
     case StreamDelivery::kReliableOverRepeated:
       return {L::kP2p, L::kAdaptive, L::kRepeated, L::kSafe};
   }
-  throw std::invalid_argument("Unknown stream delivery mode");
+  Raise<std::invalid_argument>("Unknown stream delivery mode");
 }
 
 bool HasLayer(std::vector<StreamLayer> const& layers, StreamLayer layer) {
@@ -53,13 +54,13 @@ bool CanStack(StreamLayer lower, StreamLayer upper) {
 void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
               std::set<std::uint32_t>& ids, unsigned depth = 0) {
   if (depth > 16) {
-    throw std::invalid_argument("Stream hierarchy is too deep");
+    Raise<std::invalid_argument>("Stream hierarchy is too deep");
   }
   for (auto const& node : nodes) {
     auto uid = node.destination.empty() ? inherited : node.destination;
     if (uid.empty() || node.id == 0 || !ids.insert(node.id).second ||
         ids.size() > 64 || node.delivery > StreamDelivery::kReliableOverRepeated) {
-      throw std::invalid_argument("Invalid or duplicate stream definition");
+      Raise<std::invalid_argument>("Invalid or duplicate stream definition");
     }
     auto const layers = ResolveLayers(node);
     auto const repeated = HasLayer(layers, StreamLayer::kRepeated);
@@ -68,31 +69,31 @@ void Validate(std::vector<StreamDefinition> const& nodes, Uid inherited,
           return !CanStack(lower, upper);
         }) != layers.end() ||
         (node.repetition && !repeated)) {
-      throw std::invalid_argument("Invalid stream layer stack");
+      Raise<std::invalid_argument>("Invalid stream layer stack");
     }
 #if !AE_SUPPORT_ADAPTIVE_DATAGRAM
     if (HasLayer(layers, StreamLayer::kAdaptive) || node.adaptive) {
-      throw std::invalid_argument("Adaptive datagram support is disabled");
+      Raise<std::invalid_argument>("Adaptive datagram support is disabled");
     }
 #else
     if (node.repetition &&
         (node.repetition->max_attempts == 0 ||
          node.repetition->max_attempts > RepeatDatagramConfig::kMaxAttempts ||
          node.repetition->latency_target == Duration::zero())) {
-      throw std::invalid_argument("Invalid stream repetition policy");
+      Raise<std::invalid_argument>("Invalid stream repetition policy");
     }
 #endif
     if (node.adaptive && !node.adaptive->ToConfig().Validate()) {
-      throw std::invalid_argument("Invalid stream adaptation policy");
+      Raise<std::invalid_argument>("Invalid stream adaptation policy");
     }
     if (node.storage) {
-      throw std::logic_error("Offline storage providers are not implemented");
+      Raise<std::logic_error>("Offline storage providers are not implemented");
     }
     if (node.routing && !(node.routing->lan && AE_SUPPORT_LAN) &&
         !(node.routing->direct_ip && AE_SUPPORT_DIRECT_IP) &&
         !(node.routing->hole_punching && AE_SUPPORT_HOLE_PUNCH) &&
         !node.routing->cloud) {
-      throw std::invalid_argument("Stream has no enabled route");
+      Raise<std::invalid_argument>("Stream has no enabled route");
     }
     Validate(node.children, uid, ids, depth + 1);
   }

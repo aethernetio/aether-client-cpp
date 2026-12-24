@@ -557,8 +557,8 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
 
   // Keep the existing probe margin for thresholds divisible by one per mille.
   auto const loss_margin = loss_limit % 10 == 0
-                               ? 10 * std::max(1U, loss_limit / 50)
-                               : std::max(1U, loss_limit / 5);
+                               ? 10 * std::max<std::uint32_t>(1, loss_limit / 50)
+                               : std::max<std::uint32_t>(1, loss_limit / 5);
   auto const safe_loss_limit = loss_limit > loss_margin ? loss_limit - loss_margin : 0;
   auto const healthy_loss = !samples.confirmed.Exceeds(safe_loss_limit) &&
                             !samples.with_ack_gaps.Exceeds(safe_loss_limit);
@@ -605,7 +605,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     }
     // Limit the size of clean probes for tighter loss budgets. Even a fully
     // utilized path might drop a fraction of the traffic added by a probe.
-    auto const clean_step = std::clamp(loss_limit * 5U, 50U, 2500U);
+    auto const clean_step = std::clamp<std::uint32_t>(loss_limit * 5, 50, 2500);
     if (rate_before_loss_probe_ && samples.confirmed.lost == 0 &&
         !samples.has_ack_gaps && TryLossProbe(now, clean_step)) {
       // Clean, validated probes can recover an improved path quickly. Any
@@ -620,7 +620,7 @@ void RateController::Update(TimePoint now, Duration local_queue_age,
     // making another small probe. A failed probe restores the accepted rate.
     if (rate_controller_internal::Elapsed(now, *loss_headroom_since_,
                                           std::max(*loss_validation_window_, Duration{1s}))) {
-      TryLossProbe(now, std::min(clean_step, 500U));
+      TryLossProbe(now, std::min<std::uint32_t>(clean_step, 500));
     }
     return;
   }

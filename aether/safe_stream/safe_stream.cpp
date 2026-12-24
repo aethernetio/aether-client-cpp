@@ -15,6 +15,7 @@
  */
 
 #include "aether/safe_stream/safe_stream.h"
+#include "aether/errors.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -26,7 +27,7 @@ SafeStreamConfig SafeStreamConfig::ForAdaptiveTransport(
     std::size_t max_packet_size) {
   if (latency_target <= Duration::zero() || max_rate_bytes_per_second == 0 ||
       max_packet_size == 0 || max_packet_size > kSafeStreamMaxWindow) {
-    throw std::invalid_argument("Invalid adaptive SafeStream configuration");
+    Raise<std::invalid_argument>("Invalid adaptive SafeStream configuration");
   }
   // The delay target is one way. Allow a round trip of outstanding data and
   // keep the allocation bounded by the protocol's offset window.
@@ -66,14 +67,14 @@ SafeStreamConfig SafeStreamConfig::ForAdaptiveTransport(
 
 std::size_t SafeStreamConfig::CheckedBufferCapacity() const {
   if (window_size == 0 || window_size >= buffer_capacity / 2) {
-    throw std::invalid_argument(
+    Raise<std::invalid_argument>(
         "SafeStream window must be smaller than half the buffer");
   }
   if (window_size > kSafeStreamMaxWindow) {
-    throw std::invalid_argument("SafeStream window exceeds the wire limit");
+    Raise<std::invalid_argument>("SafeStream window exceeds the wire limit");
   }
   if (max_packet_size >= buffer_capacity) {
-    throw std::invalid_argument("SafeStream packet must fit in the buffer");
+    Raise<std::invalid_argument>("SafeStream packet must fit in the buffer");
   }
   return buffer_capacity;
 }

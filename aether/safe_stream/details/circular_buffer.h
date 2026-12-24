@@ -18,6 +18,7 @@
 #define AETHER_SAFE_STREAM_DETAILS_CIRCULAR_BUFFER_H_
 
 #include <algorithm>
+#include "aether/errors.h"
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -58,7 +59,7 @@ class CircularBuffer {
   /**
    * \brief Push new data and return its range
    */
-  constexpr Result<index_range_type, CircularBufferError> Push(
+  Result<index_range_type, CircularBufferError> Push(
       std::span<value_type const> data) noexcept {
     return Insert(end_, data);
   }
@@ -68,7 +69,7 @@ class CircularBuffer {
    * \param pos - the position to insert at must be after begin_
    * \param data - the data to insert
    */
-  constexpr Result<index_range_type, CircularBufferError> Insert(
+  Result<index_range_type, CircularBufferError> Insert(
       index_type pos, std::span<value_type const> data) noexcept {
     auto const offset = Distance(begin_, pos);
     if (offset >= buffer_.size() || data.size() > buffer_.size() - 1 - offset) {
@@ -93,7 +94,7 @@ class CircularBuffer {
    * \brief Read the data with size from start
    * \param start - the position to read from must be in range begin_..end_
    */
-  constexpr Result<DSpan, CircularBufferError> Read(
+  Result<DSpan, CircularBufferError> Read(
       index_type start, std::size_t size) const noexcept {
     if ((begin_ == end_) || Distance(start, end_) == 0) {
       return Error{CircularBufferError::kEmptyBuffer};
@@ -156,7 +157,7 @@ class CircularBuffer {
  private:
   static std::size_t CheckedCapacity(std::size_t capacity) {
     if (capacity < 3 || capacity > kSafeStreamIndexPeriod / 2) {
-      throw std::invalid_argument("Invalid SafeStream buffer capacity");
+      Raise<std::invalid_argument>("Invalid SafeStream buffer capacity");
     }
     return capacity;
   }

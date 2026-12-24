@@ -23,6 +23,7 @@
 
 #include "aether-miscpp/serialization/binary_archive.h"
 
+#include "aether/errors.h"
 #include "aether/types/packed_size.h"
 
 namespace ae {
@@ -39,8 +40,15 @@ struct VectorBuffer {
   }
 
   seri::SeriResult Write(seri::DataWriteTag tag) {
-    buff.insert(std::end(buff), static_cast<std::uint8_t const*>(tag.data),
-                static_cast<std::uint8_t const*>(tag.data) + tag.size);
+    if (tag.size == 0) {
+      return Ok{seri::good};
+    }
+    auto const offset = buff.size();
+    if (tag.size > buff.max_size() - offset) {
+      Raise<std::length_error>("Serialized data exceeds vector capacity");
+    }
+    buff.resize(offset + tag.size);
+    std::memcpy(buff.data() + offset, tag.data, tag.size);
     return Ok{seri::good};
   }
 

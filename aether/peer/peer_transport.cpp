@@ -1,5 +1,6 @@
 // Copyright 2026 Aethernet Inc. Licensed under the Apache License, Version 2.0.
 #include "aether/peer/peer_transport.h"
+#include "aether/errors.h"
 #if AE_SUPPORT_P2P
 #  include <algorithm>
 #  include <array>
@@ -113,16 +114,16 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
         rendezvous_datagrams{context} {
     if (settings.app_id.empty() || settings.services.size() > 32 ||
         settings.direct_peers.size() > 32 || settings.discovery_port == 0) {
-      throw std::invalid_argument("Invalid peer configuration");
+      Raise<std::invalid_argument>("Invalid peer configuration");
     }
 #  if !AE_SUPPORT_DIRECT_IP
     if (!settings.direct_peers.empty()) {
-      throw std::invalid_argument("Direct IP is disabled in this build");
+      Raise<std::invalid_argument>("Direct IP is disabled in this build");
     }
 #  endif
 #  if !AE_SUPPORT_HOLE_PUNCH
     if (settings.rendezvous) {
-      throw std::invalid_argument("Hole punching is disabled in this build");
+      Raise<std::invalid_argument>("Hole punching is disabled in this build");
     }
 #  endif
 
@@ -133,14 +134,14 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
           !ValidRendezvousEndpoint(settings.rendezvous->endpoint)) ||
          (!settings.rendezvous->standard &&
           !settings.rendezvous->dual_socket))) {
-      throw std::invalid_argument("Invalid rendezvous configuration");
+      Raise<std::invalid_argument>("Invalid rendezvous configuration");
     }
 #  endif
 
     for (auto const& peer : settings.direct_peers) {
       if (peer.uid.empty() || peer.endpoint.port == 0 ||
           peer.endpoint.address.Index() != AddrVersion::kIpV4) {
-        throw std::invalid_argument(
+        Raise<std::invalid_argument>(
             "Direct peer requires a UID and an IPv4 endpoint");
       }
     }
@@ -149,12 +150,12 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
       if (!VerifyPeerCertificate(identity.certificate, root) ||
           !VerifyPeerBytes(identity.certificate.public_key,
                            SignPeerBytes(identity.private_key, probe), probe)) {
-        throw std::invalid_argument("Invalid local peer identity");
+        Raise<std::invalid_argument>("Invalid local peer identity");
       }
     }
 #  if !AE_SUPPORT_LAN
     if (settings.discovery) {
-      throw std::invalid_argument("LAN is disabled in this build");
+      Raise<std::invalid_argument>("LAN is disabled in this build");
     }
 #  endif
     RefreshInterfaces();
@@ -227,12 +228,16 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
           return;
         }
       }
+#if AE_EXCEPTIONS_ENABLED
       try {
+#endif
         AddSocket(iface, port, lane, require_pin);
         added = true;
+#if AE_EXCEPTIONS_ENABLED
       } catch (std::runtime_error const&) {
         // Interface removal or a bind conflict affects only this lane.
       }
+#endif
     };
     ensure(settings.listen_port, PunchLane::kStandard);
 #  if AE_SUPPORT_HOLE_PUNCH
@@ -810,11 +815,15 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
   }
   void RefreshInterfaces() {
     std::vector<PeerInterface> available;
+#if AE_EXCEPTIONS_ENABLED
     try {
+#endif
       available = PeerUdp::ActiveInterfaces();
+#if AE_EXCEPTIONS_ENABLED
     } catch (std::runtime_error const&) {
       return;
     }
+#endif
     bool changed = false;
     for (std::size_t index = 0; index < sockets.size(); ++index) {
       auto const& socket = sockets[index];
@@ -862,14 +871,18 @@ struct PeerTransport::Impl : std::enable_shared_from_this<PeerTransport::Impl> {
 #  if AE_SUPPORT_LAN
     if (settings.discovery && (changed || !discovery)) {
       discovery.reset();
+#if AE_EXCEPTIONS_ENABLED
       try {
+#endif
         discovery = std::make_unique<PeerUdp>(Address{IpV4Addr {
                                                 {0, 0, 0, 0}
                                               }},
                                               settings.discovery_port, true);
+#if AE_EXCEPTIONS_ENABLED
       } catch (std::runtime_error const&) {
         // Rejoin memberships on the next interface scan.
       }
+#endif
     }
 #  endif
     if (changed) {
@@ -1610,7 +1623,7 @@ void PeerTransport::Connect(DirectPeer const& peer) {
 
   if (peer.uid.empty() || peer.endpoint.port == 0 ||
       peer.endpoint.address.Index() != AddrVersion::kIpV4) {
-    throw std::invalid_argument(
+    Raise<std::invalid_argument>(
         "Direct peer requires a UID and an IPv4 endpoint");
   }
   auto& peers = impl_->settings.direct_peers;
@@ -1626,7 +1639,7 @@ void PeerTransport::Connect(DirectPeer const& peer) {
 
 #  else
   static_cast<void>(peer);
-  throw std::logic_error("Direct IP is disabled in this build");
+  Raise<std::logic_error>("Direct IP is disabled in this build");
 #  endif
 }
 bool PeerTransport::Send(Uid const& uid, DataBuffer const& data, bool lan,

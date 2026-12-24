@@ -15,6 +15,7 @@
  */
 
 #include "aether/client.h"
+#include "aether/errors.h"
 #include "aether/client_messages/priority_send_queue.h"
 
 #include <stdexcept>
@@ -222,7 +223,7 @@ void Client::SetConfig(std::string client_id, Uid parent_uid, Uid uid,
                        Uid ephemeral_uid, Key master_key, Cloud::ptr cloud,
                        PeerIdentity peer_identity) {
   if (peer_identity.certified && peer_identity.certificate.uid != uid) {
-    throw std::invalid_argument("Peer identity belongs to another UID");
+    Raise<std::invalid_argument>("Peer identity belongs to another UID");
   }
   client_id_ = std::move(client_id);
   parent_uid_ = parent_uid;

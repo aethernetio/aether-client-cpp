@@ -15,6 +15,7 @@
  */
 
 #include "aether/client_messages/p2p_message_stream.h"
+#include "aether/errors.h"
 
 #include <algorithm>
 #include <chrono>
@@ -239,12 +240,12 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
   assert(!destination_.empty());
   if (!send_policy_.max_packet_bytes ||
       send_policy_.max_packet_bytes > AE_SOCKET_SEND_BUFFER_BYTES - 256) {
-    throw std::invalid_argument("Invalid stream packet budget");
+    Raise<std::invalid_argument>("Invalid stream packet budget");
   }
 #if AE_SUPPORT_RAW_BALANCER
   if (binding_.resource &&
       (!handle_ || send_policy_.max_packet_bytes <= kRawHeaderBytes)) {
-    throw std::invalid_argument(
+    Raise<std::invalid_argument>(
         "Balanced Raw needs a return port and frame budget");
   }
   auto& queue = binding_.resource ? *binding_.resource : client->send_queue();
@@ -287,9 +288,12 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
 #endif
 #if AE_SUPPORT_RAW_BALANCER
   if (binding_.resource) {
+#if AE_EXCEPTIONS_ENABLED
     try {
+#endif
       raw_flow_ = binding_.resource->OpenRawFlow(this, send_policy_.priority,
                                                  binding_.weight);
+#if AE_EXCEPTIONS_ENABLED
     } catch (...) {
       client->message_stream_manager().ReleasePeerRoute(
           destination_, route_policy_.keep_backup_channels,
@@ -297,6 +301,7 @@ P2pStream::P2pStream(AeContext const& ae_context, Ptr<Client> const& client,
           route_policy_.direct_ip, transport_mode_ == TransportMode::kUdpOnly);
       throw;
     }
+#endif
   }
 #endif
 }

@@ -85,6 +85,7 @@ class OpState {
 
   constexpr void start() noexcept {
     sub_ = event_->Subscribe([this](auto&&... args) noexcept {
+      sub_.Reset();
       if constexpr (std::is_void_v<result_type>) {
         handler_(std::forward<decltype(args)>(args)...);
         stdexec::set_value(std::move(receiver_));
@@ -104,7 +105,6 @@ class OpState {
           stdexec::set_value(std::move(receiver_), std::move(res));
         }
       }
-      sub_.Reset();
     });
   }
 
