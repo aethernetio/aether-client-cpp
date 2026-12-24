@@ -30,6 +30,19 @@
 #  include "aether/cloud_connections/cloud_connections_tele.h"
 
 namespace ae {
+namespace {
+Duration RefreshInterval(RxTimingConf timing, Channel const& channel) {
+  auto const endpoint = channel.endpoint();
+  if (!endpoint || (endpoint->protocol != Protocol::kTcp &&
+                    endpoint->protocol != Protocol::kUdp) ||
+      timing.rx_window != timing.interval) {
+    return timing.interval;
+  }
+  // Keep the advertised window and interval intact. Allow the next Ping to
+  // reach the relay before its end-exclusive receive window closes.
+  return timing.interval - std::min(kLocalPresenceGuard, timing.interval / 10);
+}
+}  // namespace
 
 PingCloudServers::ServerPing::ServerPing(
     AeContext const& ae_context, ClientConnectivityPolicy& policy,
@@ -170,16 +183,7 @@ auto PingCloudServers::ServerPing::MakePing() {
                        timing_conf_.rx_window.count());
       ping_->Start(current_time);
       OpenRxWindow(current_time);
-      auto refresh = timing_conf_.interval;
-      if (auto endpoint = c->endpoint();
-          endpoint && endpoint->protocol == Protocol::kTcp &&
-          timing_conf_.rx_window == timing_conf_.interval) {
-        // On a continuously receiving TCP path the next Ping must arrive
-        // before the relay's end-exclusive window closes. Keep the advertised
-        // interval unchanged and reserve time for scheduler and socket delay.
-        refresh -= std::min(kLocalPresenceGuard, refresh / 10);
-      }
-      next_ping_time_ = current_time + refresh;
+      next_ping_time_ = current_time + RefreshInterval(timing_conf_, *c);
       if (!cloud_sc_->quarantine()) {
         policy_->ReportNextServiceTime(priority_, next_ping_time_);
       }
@@ -242,7 +246,7 @@ void PingCloudServers::ServerPing::Start() {
       if (channel.get() == ping_wait_channel_ && endpoint &&
           endpoint->protocol == Protocol::kUdp && ping_->RetryCloudProbe(now)) {
         OpenRxWindow(now);
-        next_ping_time_ = now + timing_conf_.interval;
+        next_ping_time_ = now + RefreshInterval(timing_conf_, *channel);
         policy_->ReportNextServiceTime(priority_, next_ping_time_);
         ScheduleNextPeriodicStart();
         return;
