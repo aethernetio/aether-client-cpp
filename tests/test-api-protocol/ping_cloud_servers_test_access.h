@@ -22,6 +22,10 @@
 #if AE_ENABLE_PING
 namespace ae {
 struct PingCloudServersTestAccess {
+  static TimePoint NextServiceTime(PingCloudServers& pcs, ServerId server_id) {
+    return pcs.server_pings_.at(server_id)->next_service_time();
+  }
+
   static void CancelPeriodicStart(PingCloudServers& pcs, ServerId server_id) {
     auto it = pcs.server_pings_.find(server_id);
     if (it != pcs.server_pings_.end()) {

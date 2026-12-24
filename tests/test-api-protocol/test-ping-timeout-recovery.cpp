@@ -171,6 +171,7 @@ struct ChannelPolicy {
   AeContext const* ctx{nullptr};
   ServerId server_id{};
   std::map<ServerId, TrackedMockStream*>* streams{nullptr};
+  bool tcp{};
 };
 
 class PingTimeoutRecoveryChannel final : public Channel {
@@ -205,7 +206,10 @@ class PingTimeoutRecoveryChannel final : public Channel {
   Duration ResponseTimeout() const override {
     return std::chrono::milliseconds{50};
   }
-  std::optional<Endpoint> endpoint() const override { return std::nullopt; }
+  std::optional<Endpoint> endpoint() const override {
+    if (!policy_.tcp) return std::nullopt;
+    return Endpoint{{IpV4Addr{{127, 0, 0, 1}}, 9021}, Protocol::kTcp};
+  }
 
  private:
   ChannelPolicy policy_;
@@ -288,7 +292,8 @@ struct Env {
 
 std::unique_ptr<Env> MakeEnv(bool start_ping_cloud = true,
                              std::size_t max_selected = kMaxSelectedServers,
-                             bool retain_connections = false) {
+                             bool retain_connections = false,
+                             bool tcp = false) {
   auto env = std::make_unique<Env>();
   Env& e = *env;
 
@@ -314,7 +319,7 @@ std::unique_ptr<Env> MakeEnv(bool start_ping_cloud = true,
   for (auto sid : {kServerA, kServerB}) {
     auto server = aether->GetServer(sid).Load();
     ChannelPolicy pol{
-        .ctx = &e.ae_ctx, .server_id = sid, .streams = &e.streams};
+        .ctx = &e.ae_ctx, .server_id = sid, .streams = &e.streams, .tcp = tcp};
     server->channels = {
         PingTimeoutRecoveryChannel::ptr::Create(CreateWith{*e.domain}, pol)};
   }
@@ -665,6 +670,26 @@ void test_ExpiryWithoutPongDisconnectsOnce() {
   TEST_ASSERT_NULL(a->client_connection());
 }
 
+void test_TcpContinuousWindowRefreshesBeforeExpiry() {
+  using namespace std::chrono_literals;
+  auto env = MakeEnv(false, kMaxSelectedServers, false, true);
+  TEST_ASSERT_NOT_NULL(env);
+  auto& h = *env;
+  auto& policy = *h.client->connectivity_policy().Load();
+  policy.ConfigureRxTimings().ForAllPriorities(RxTimingConf::Every(1s));
+  h.ping_cloud =
+      std::make_unique<PingCloudServers>(h.ae_ctx, *h.connections, policy);
+  h.ctx.Advance(10ms);
+  auto const* ping =
+      PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, kServerA);
+  TEST_ASSERT_NOT_NULL(ping);
+  TEST_ASSERT_TRUE(ping->interval() == 1s);
+  TEST_ASSERT_TRUE(ping->rx_window() == 1s);
+  TEST_ASSERT_TRUE(PingCloudServersTestAccess::NextServiceTime(
+                       *h.ping_cloud, kServerA) ==
+                   ping->send_time() + 1s - kLocalPresenceGuard);
+}
+
 void test_UdpRetryPreservesDeadlineAndRejectsStaleAck() {
   auto env = MakeEnv(false);
   auto& h = *env;
@@ -949,6 +974,7 @@ void test_SoftQuarantinePreservesConfirmedPresenceUntilDeadline() {
 
 int test_ping_timeout_recovery_run() {
   UNITY_BEGIN();
+  RUN_TEST(ae::test_ping_timeout_recovery::test_TcpContinuousWindowRefreshesBeforeExpiry);
   RUN_TEST(ae::test_ping_timeout_recovery::test_UdpRetryPreservesDeadlineAndRejectsStaleAck);
   RUN_TEST(test_SoftQuarantinePreservesConfirmedPresenceUntilDeadline);
   RUN_TEST(ae::test_ping_timeout_recovery::

@@ -170,7 +170,16 @@ auto PingCloudServers::ServerPing::MakePing() {
                        timing_conf_.rx_window.count());
       ping_->Start(current_time);
       OpenRxWindow(current_time);
-      next_ping_time_ = current_time + timing_conf_.interval;
+      auto refresh = timing_conf_.interval;
+      if (auto endpoint = c->endpoint();
+          endpoint && endpoint->protocol == Protocol::kTcp &&
+          timing_conf_.rx_window == timing_conf_.interval) {
+        // On a continuously receiving TCP path the next Ping must arrive
+        // before the relay's end-exclusive window closes. Keep the advertised
+        // interval unchanged and reserve time for scheduler and socket delay.
+        refresh -= std::min(kLocalPresenceGuard, refresh / 10);
+      }
+      next_ping_time_ = current_time + refresh;
       if (!cloud_sc_->quarantine()) {
         policy_->ReportNextServiceTime(priority_, next_ping_time_);
       }
