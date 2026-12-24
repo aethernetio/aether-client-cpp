@@ -78,6 +78,7 @@ class SafeStreamSendAction {
       : ae_context_{ae_context},
         delegate_{&delegate},
         max_repeat_count_{config.max_repeat_count},
+        preserve_on_retry_limit_{config.preserve_on_retry_limit},
         window_size_{config.window_size},
         minimum_ack_timeout_{config.minimum_ack_timeout},
         sending_buffer_{
@@ -210,6 +211,11 @@ class SafeStreamSendAction {
                                           (selected_sch.repeat_count - 1)));
     auto wait_timeout = Duration{
         static_cast<Duration::rep>(wait_ack_timeout * increase_factor)};
+    if (preserve_on_retry_limit_ &&
+        selected_sch.repeat_count >= max_repeat_count_) {
+      // A stale RTT sample from before the outage must not postpone recovery.
+      wait_timeout = std::max(minimum_ack_timeout_, Duration{500ms});
+    }
     auto wait_time = selected_sch.send_time + wait_timeout;
 
     repeat_timer_ = ae_context_.scheduler().DelayedTask(
@@ -226,11 +232,12 @@ class SafeStreamSendAction {
     }
     AETHER_TELED_DEBUG("Wait ack timeout, repeat offset {}", range.left);
     auto const begin = sending_buffer_.begin();
-    RetryChunkAt(Distance(range.left, begin) <= range.distance() ? begin
-                                                                : range.left);
+    auto const index = Distance(range.left, begin) <= range.distance()
+                           ? begin : range.left;
+    RetryChunkAt(index, true);
   }
 
-  void RetryChunkAt(IndexType index) {
+  void RetryChunkAt(IndexType index, bool from_timeout = false) {
     auto const begin = sending_buffer_.begin();
     auto const outstanding = Distance(begin, last_sent_);
     if (Distance(begin, index) >= outstanding) {
@@ -238,6 +245,13 @@ class SafeStreamSendAction {
     }
     auto const* chunk = sending_chunks_.Containing(index);
     if (chunk == nullptr) {
+      return;
+    }
+    if (preserve_on_retry_limit_ && !from_timeout &&
+        chunk->repeat_count >= max_repeat_count_) {
+      // A failed handoff or a missing-range request must not spin while
+      // the path is down. Keep the bytes and wait for the scheduled probe.
+      EnqueueRepeatTimeout();
       return;
     }
     auto const start = Distance(begin, chunk->range.left) < outstanding
@@ -278,11 +292,13 @@ class SafeStreamSendAction {
     auto& send_chunk =
         sending_chunks_.Register(chunk_range, current_time, retransmitting);
 
-    send_chunk.repeat_count++;
-    if (send_chunk.repeat_count > max_repeat_count_) {
+    if (send_chunk.repeat_count < max_repeat_count_) {
+      ++send_chunk.repeat_count;
+    } else if (!preserve_on_retry_limit_ || max_repeat_count_ == 0) {
       AETHER_TELED_ERROR("Repeat count exceeded");
       return Error{2};
     }
+    // Recovery probes keep the original byte range and saturate the counter.
     return Ok{std::pair{dspan, send_chunk}};
   }
 
@@ -408,6 +424,7 @@ class SafeStreamSendAction {
   ISafeStreamSendActionDelegate* delegate_;
 
   std::uint8_t max_repeat_count_{};
+  bool preserve_on_retry_limit_{};
   std::size_t window_size_{};
   Duration minimum_ack_timeout_{};
   std::size_t max_payload_size_{};

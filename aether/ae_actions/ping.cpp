@@ -131,13 +131,35 @@ void Ping::Start(TimePoint current_time) {
     return;
   }
   ArmResponse(cc->client_safe_api().ping_ack_context_event(), current_time);
+  SendCloudProbe(*cc);
+}
+
+bool Ping::RetryCloudProbe(TimePoint current_time) {
+  if (!cloud_server_connection_ || !IsPending() ||
+      current_time >= request_deadline_ || ack_dispatch_sub_) {
+    return false;
+  }
+  auto* cc = cloud_server_connection_->client_connection();
+  if (!cc || !cc->stream_info().is_writable) {
+    return false;
+  }
+  // A late response to the old request cannot certify the new receive window.
+  write_sub_.Reset();
+  write_fail_dispatch_sub_.Reset();
+  context_id_ = NextPingContextId();
+  request_start_ = current_time;
+  SendCloudProbe(*cc);
+  return true;
+}
+
+void Ping::SendCloudProbe(ClientServerConnection& connection) {
   if (BenchDropPing(false)) {
     return;
   }
   PresenceApiTrace("ping_context_send", server_id_, context_id_);
 
   auto& write_action =
-      cc->AuthorizedApiCall([this](ApiContext<AuthorizedApi>& auth_api) {
+      connection.AuthorizedApiCall([this](ApiContext<AuthorizedApi>& auth_api) {
         auto next_ping_hint_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 next_ping_hint_)
@@ -169,7 +191,7 @@ void Ping::Start(TimePoint current_time) {
   }
 
 #  if DEBUG
-  cc->LoginApiCall(
+  connection.LoginApiCall(
       [&](ApiContext<LoginApi>& api_call) { api_call->GetMyIp(); });
 #  endif
 }
@@ -178,6 +200,7 @@ void Ping::ArmResponse(AckEvent const& acknowledgements,
                        TimePoint current_time) {
   state_ = RequestState::kPending;
   request_start_ = current_time;
+  request_deadline_ = current_time + timeout_;
   // Arm both completion paths before sending, including a synchronous ack.
   wait_result_sub_ =
       acknowledgements.Subscribe([this](std::uint64_t response_id) {
@@ -188,7 +211,7 @@ void Ping::ArmResponse(AckEvent const& acknowledgements,
         }
       });
   timeout_sub_ = ae_context_.scheduler().DelayedTask(
-      [this]() { PingResponseTimeout(context_id_); }, current_time + timeout_);
+      [this]() { PingResponseTimeout(context_id_); }, request_deadline_);
 }
 
 void Ping::EmitWriteFailureFromWriteCallback() {
@@ -207,7 +230,7 @@ void Ping::PingResponse(std::uint64_t request_id) {
   }
   write_fail_dispatch_sub_.Reset();
   if (ack_on_scheduler_) {
-    if (state_ == RequestState::kPending && Now() > request_start_ + timeout_) {
+    if (state_ == RequestState::kPending && Now() > request_deadline_) {
       state_ = RequestState::kTimedOut;
       timeout_sub_.Reset();
       write_sub_.Reset();

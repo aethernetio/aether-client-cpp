@@ -30,6 +30,7 @@ namespace {
 #if AE_SUPPORT_ADAPTIVE_DATAGRAM
 SafeStreamConfig AdaptiveTransportConfig(SafeStreamConfig config) {
   config.wait_for_writable_transport = true;
+  config.preserve_on_retry_limit = true;
   if (config.minimum_ack_timeout == Duration::zero()) {
     config.minimum_ack_timeout = 1s;
   }

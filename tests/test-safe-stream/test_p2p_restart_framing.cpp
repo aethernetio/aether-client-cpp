@@ -13,6 +13,7 @@
 #include "aether/transport/system_sockets/udp/udp.h"
 #include "tests/test-safe-stream/stream-test-ctx.h"
 #include "tests/test-stream/mock_write_stream.h"
+#include "aether/write_action/failed_write_action.h"
 
 namespace ae::test_p2p_restart_framing {
 class WireClient final : public SafeStreamApi {
@@ -221,6 +222,65 @@ void ExhaustedWriteRecoversAtTheNextMessageBoundary() {
       (messages == std::vector<DataBuffer>{{'a'}, {'n', 'e', 'w'}}));
 }
 
+void AdaptiveRecoveryPreservesUnacknowledgedPrefix() {
+  TestContext context;
+  auto now = Now();
+  class InterruptedWire final : public MockWriteStream {
+   public:
+    explicit InterruptedWire(TestContext& context)
+        : MockWriteStream{context, 1200}, context_{context} {}
+    WriteAction& Write(DataBuffer&& data) override {
+      if (!offline) {
+        return MockWriteStream::Write(std::move(data));
+      }
+      return failure_.emplace(context_);
+    }
+    bool offline{};
+   private:
+    AeContext context_;
+    std::optional<FailedWriteAction> failure_;
+  };
+  auto tx = std::make_shared<InterruptedWire>(context);
+  auto rx = std::make_shared<MockWriteStream>(context, 1200);
+  auto config = SafeStreamConfig::ForP2pTransport(100ms, 4000000, 1024);
+  config.max_pending_writes = 256;
+  P2pSafeStream sender{context, config, tx};
+  P2pSafeStream receiver{context, config, rx};
+  MultiSubscription subscriptions;
+  std::vector<DataBuffer> received;
+  unsigned resets = 0;
+  unsigned failures = 0;
+  subscriptions += tx->on_write_event().Subscribe(
+      [&](DataBuffer& bytes) { rx->WriteOut(bytes); });
+  subscriptions += rx->on_write_event().Subscribe(
+      [&](DataBuffer& bytes) { tx->WriteOut(bytes); });
+  subscriptions += receiver.receive_reset_event().Subscribe([&] { ++resets; });
+  subscriptions += receiver.out_data_event().Subscribe(
+      [&](DataBuffer const& data) { received.push_back(data); });
+  auto send = [&](unsigned number) {
+    DataBuffer block(1000, static_cast<std::uint8_t>(number));
+    block[0] = static_cast<std::uint8_t>(number >> 8);
+    subscriptions += sender.Write(std::move(block)).status_event().Subscribe(
+        [&](auto status) { failures += status != WriteAction::Status::kSuccess; });
+  };
+  auto tick = [&] { context.Update(now += 1ms); };
+  send(0);
+  for (unsigned i = 0; i < 25; ++i) tick();
+  TEST_ASSERT_EQUAL(1, received.size());
+  tx->offline = true;
+  for (unsigned n = 1; n <= 256; ++n) send(n);
+  for (unsigned i = 0; i < 5500; ++i) tick();
+  tx->offline = false;
+  for (unsigned i = 0; i < 20000 && received.size() < 257; ++i) tick();
+  TEST_ASSERT_EQUAL(0, failures);
+  TEST_ASSERT_EQUAL(257, received.size());
+  TEST_ASSERT_EQUAL(1, resets);
+  for (unsigned n = 0; n < received.size(); ++n) {
+    TEST_ASSERT_EQUAL(1000, received[n].size());
+    TEST_ASSERT_EQUAL(n >> 8, received[n][0]);
+    TEST_ASSERT_EQUAL(n & 255, received[n][1]);
+  }
+}
 void WireDeltaRoundTripsAtFourByteLimit() {
   constexpr auto kShortBoundary = SafeStreamWireDelta::kWireTier0;
   constexpr auto kMediumBoundary = SafeStreamWireDelta::kMaxBoundaryCode;
@@ -436,6 +496,7 @@ int test_p2p_restart_framing() {
   RUN_TEST(ae::test_p2p_restart_framing::RestartDiscardsIncompleteOuterFrame);
   RUN_TEST(ae::test_p2p_restart_framing::
                ExhaustedWriteRecoversAtTheNextMessageBoundary);
+  RUN_TEST(ae::test_p2p_restart_framing::AdaptiveRecoveryPreservesUnacknowledgedPrefix);
   RUN_TEST(ae::test_p2p_restart_framing::WireDeltaRoundTripsAtFourByteLimit);
   RUN_TEST(ae::test_p2p_restart_framing::WindowTooLargeForBufferIsRejected);
   RUN_TEST(ae::test_p2p_restart_framing::WindowAboveWireLimitIsRejected);

@@ -145,8 +145,16 @@ auto PingCloudServers::ServerPing::MakePing() {
       channel_changed_sub_ =
           cc->server_connection().channel_changed_event().Subscribe(
               [this]() { ChannelChanged(); });
+      auto timeout = c->ResponseTimeout();
+      if (auto endpoint = c->endpoint();
+          endpoint && endpoint->protocol == Protocol::kUdp) {
+        // Even on loopback, the measured RTT can be shorter than a single
+        // receive interval. Allow one periodic retry before quarantine.
+        auto const interval = std::min(timing_conf_.interval, Duration{2500ms});
+        timeout = std::max(timeout, interval * 2);
+      }
       ping_.emplace(ae_context_, *cloud_sc_, timing_conf_.interval,
-                    timing_conf_.rx_window, c->ResponseTimeout());
+                    timing_conf_.rx_window, timeout);
 
       ping_blocker_ = policy_->AcquireSuspendBlock();
       ping_->result_event().Subscribe(
@@ -214,6 +222,23 @@ void PingCloudServers::ServerPing::Start() {
     ping_wait_channel_ = nullptr;
   }
   if (ping_ && (ping_->IsPending() || ping_->IsAwaitingLateResponse())) {
+    auto const now = Now();
+    if (ping_->IsPending() && now >= next_ping_time_ &&
+        timing_conf_.interval > Duration::zero() &&
+        PingWaitBindingMatches(ping_epoch_) && IsCurrentRxTarget()) {
+      auto channel = ping_wait_connection_->server_connection().current_channel();
+      auto endpoint = channel ? channel->endpoint() : std::nullopt;
+      // An unanswered UDP probe must not leave a gap in the advertised
+      // receive window while the original response deadline is still active.
+      if (channel.get() == ping_wait_channel_ && endpoint &&
+          endpoint->protocol == Protocol::kUdp && ping_->RetryCloudProbe(now)) {
+        OpenRxWindow(now);
+        next_ping_time_ = now + timing_conf_.interval;
+        policy_->ReportNextServiceTime(priority_, next_ping_time_);
+        ScheduleNextPeriodicStart();
+        return;
+      }
+    }
     PresenceApiTrace("ping_defer_start", cloud_sc_->server_id());
     deferred_start_after_ping_ = true;
     return;
