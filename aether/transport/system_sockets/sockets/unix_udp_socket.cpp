@@ -25,6 +25,7 @@
 #  include <sys/socket.h>
 #  include <unistd.h>
 
+#  include <algorithm>
 #  include <cerrno>
 
 #  include "aether-miscpp/misc/defer.h"
@@ -76,6 +77,11 @@ int UnixUdpSocket::MakeSocket() {
   AETHER_TELED_DEBUG("UDP receive buffer requested {} effective {}",
                      AE_UDP_SOCKET_RECEIVE_BUFFER_BYTES, effective);
   int send_buffer = AE_SOCKET_SEND_BUFFER_BYTES;
+#  if defined(__linux__) && !defined(__ANDROID__)
+  // Linux accounts for packet metadata in SO_SNDBUF. Keep enough space for
+  // a burst of cloud datagrams without spinning on a full socket.
+  send_buffer = std::max(send_buffer, 128 * 1024);
+#  endif
   if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &send_buffer,
                  sizeof(send_buffer)) != 0) {
     AETHER_TELED_ERROR("Cannot set UDP send buffer {}", errno);
