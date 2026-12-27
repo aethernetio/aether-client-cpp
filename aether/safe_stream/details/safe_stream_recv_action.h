@@ -172,7 +172,8 @@ class SafeStreamRecvAction {
     ack_urgent_ = urgent;
     ack_timer_ = ae_context_.scheduler().DelayedTask(
         [this]() { HandleAcknowledgement(); },
-        urgent ? Duration::zero() : send_ack_timeout_);
+        ae_context_.scheduler().CurrentTime() +
+            (urgent ? Duration::zero() : send_ack_timeout_));
   }
 
   void EnqueueMissing() {
@@ -180,7 +181,8 @@ class SafeStreamRecvAction {
       return;
     }
     missing_timer_ = ae_context_.scheduler().DelayedTask(
-        [this]() { HandleMissing(); }, send_repeat_timeout_);
+        [this]() { HandleMissing(); },
+        ae_context_.scheduler().CurrentTime() + send_repeat_timeout_);
   }
 
   void HandleCompletedChains() {

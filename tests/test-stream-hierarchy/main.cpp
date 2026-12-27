@@ -376,6 +376,10 @@ void MixedDelivery(unsigned delay_ms, unsigned loss_every) {
   adaptive.routing.reset();
   adaptive.delivery = StreamDelivery::kAdaptiveDatagram;
   adaptive.sending = StreamSendPolicy{SendPriority::kRealtime, 900};
+  // Mixed delivery tests loss and ordering. Allow for scheduler pauses on
+  // shared runners. The separate deadline test checks expiry explicitly.
+  adaptive.adaptive = StreamAdaptivePolicy{};
+  adaptive.adaptive->latency_target = std::chrono::seconds{1};
   root.children.push_back(adaptive);
 #  endif
   a->ConfigureStreams({root});

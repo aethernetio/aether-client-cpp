@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdio>  //IWYU pragma: keep
 #include <mutex>
+#include <optional>
 
 #include "aether/tasks/details/task_manager.h"
 #include "aether/tasks/details/task_subsctiption.h"
@@ -79,6 +80,12 @@ class ManualTaskScheduler {
     owner.Reset();
   }
 
+  // Use the same clock as the current scheduler turn, including simulations.
+  TimePointType CurrentTime() {
+    auto lock = std::scoped_lock{lock_};
+    return update_time_ ? *update_time_ : TimePointType::clock::now();
+  }
+
   /**
    * \brief Call Update on a loop with current time.
    * \param current_time - current time point is used to check if delayed tasks
@@ -88,6 +95,7 @@ class ManualTaskScheduler {
   TimePointType Update(
       TimePointType current_time = TimePointType::clock::now()) {
     auto lock = std::unique_lock{lock_};
+    update_time_ = current_time;
     trigger_.store(false, std::memory_order::release);
     CheckOverflows();
 
@@ -98,6 +106,7 @@ class ManualTaskScheduler {
     // run delayed tasks
     task_manager_.delayed().StealTasks(current_time, delay_list_);
     UpdateTasks(lock, delay_list_, task_manager_.delayed());
+    update_time_.reset();
 
     // return amount of time for next update
     if (task_manager_.delayed().size() != 0) {
@@ -189,6 +198,7 @@ class ManualTaskScheduler {
   delayed_list_t delay_list_;
 
   std::mutex lock_;
+  std::optional<TimePointType> update_time_;
   std::atomic_bool trigger_{false};
   std::condition_variable cv_;
   std::size_t overflow_counter_{};

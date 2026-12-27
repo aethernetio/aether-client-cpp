@@ -1633,10 +1633,12 @@ void test_ClientPresenceReportsPeerRoutesWithoutAethernet() {
   settings.discovery = true;
   a->ConfigurePeer(settings);
   b->ConfigurePeer(settings);
+  // Reconfiguration discards the old direct connection. Subsequent incoming
+  // connections may use a different interface from the discovered LAN path.
+  TEST_ASSERT_FALSE(
+      a->GetPeerPresence(b->uid()).IsOnlineVia(OnlineType::kDirectIp));
   TEST_ASSERT_TRUE(wait([&] {
-    auto const presence = a->GetPeerPresence(b->uid());
-    return presence.IsOnlineVia(OnlineType::kLan) &&
-           !presence.IsOnlineVia(OnlineType::kDirectIp);
+    return a->GetPeerPresence(b->uid()).IsOnlineVia(OnlineType::kLan);
   }));
   auto policy = a->connectivity_policy().Load();
   auto now = Now();

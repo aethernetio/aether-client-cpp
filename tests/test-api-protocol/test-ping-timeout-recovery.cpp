@@ -791,11 +791,19 @@ void test_TransportErrorAfterSoftQuarantineBlocksLateRecovery() {
                     a->quarantine_reason());
   auto* cc = a->client_connection();
   TEST_ASSERT_NOT_NULL(cc);
+  auto const* pending =
+      PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, kServerA);
+  TEST_ASSERT_NOT_NULL(pending);
+  auto const context = pending->context_id();
   cc->Restream();
   h.ctx.Advance(std::chrono::milliseconds{50});
   TEST_ASSERT_EQUAL(CloudQuarantineReason::kTransport, a->quarantine_reason());
 
-  DeliverPingAck(h, kServerA);
+  // Restream destroys the old transport. Inject the delayed acknowledgement
+  // at the API boundary of the retained connection, with its original tag.
+  TEST_ASSERT_EQUAL_PTR(cc, a->client_connection());
+  cc->client_safe_api().OnResponseFor(PackedSize{context});
+  cc->client_safe_api().PingAck();
   h.ctx.Advance(std::chrono::milliseconds{50});
   TEST_ASSERT_TRUE(a->quarantine());
 }

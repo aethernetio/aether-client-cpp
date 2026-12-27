@@ -137,7 +137,8 @@ class SafeStreamSendAction {
 
     if (!sending_chunks_.empty()) {
       auto response_duration = std::chrono::duration_cast<Duration>(
-          Now() - sending_chunks_.front().send_time);
+          ae_context_.scheduler().CurrentTime() -
+          sending_chunks_.front().send_time);
       response_statistics_.Add(response_duration);
     }
 
@@ -185,7 +186,7 @@ class SafeStreamSendAction {
     }
     send_enqueued_ = ae_context_.scheduler().Task([this]() {
       send_enqueued_.Reset();
-      SendChunk(Now());
+      SendChunk(ae_context_.scheduler().CurrentTime());
     });
   }
 
