@@ -16,6 +16,8 @@
 
 #include <unity.h>
 
+#include "aether/aether_tele.h"
+
 void setUp() {}
 void tearDown() {}
 int test_rate_controller();
@@ -28,6 +30,9 @@ int test_saturation();
 int test_p2p_stream_write_budget();
 
 int main() {
+  // Simulations run hundreds of thousands of virtual ticks. Per-packet
+  // console output must not make their runtime depend on the CI log pipe.
+  ae::AetherTeleSink::Instance().SetRuntime({false, false, false, false, 0});
   return test_rate_controller() + test_emulated_socket() +
          test_adaptive_stream() + test_recovery_controller() +
          test_saturation() + test_p2p_stream_write_budget() +

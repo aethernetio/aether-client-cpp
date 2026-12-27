@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "aether/adaptive_datagram/adaptive_datagram_stream.h"
+#include "aether/aether_tele.h"
 #include "aether/env.h"
 #include "aether/transport/emulated/emulated_datagram_socket.h"
 #include "aether/transport/system_sockets/udp/udp.h"
@@ -370,6 +371,11 @@ int main(int argc, char* argv[]) {
     std::cerr
         << "Usage: adaptive-datagram-recovery [output.csv] [seed] [--check]\n";
     return 2;
+  }
+  if (argc == 4) {
+    // Keep the full simulated workload and throughput checks independent
+    // of the cost of console output on the test runner.
+    ae::AetherTeleSink::Instance().SetRuntime({false, false, false, false, 0});
   }
   auto const* output = argc >= 2 ? argv[1] : "adaptive-recovery.csv";
   std::array<std::uint64_t, 3> seeds{12345, 24680, 7};
