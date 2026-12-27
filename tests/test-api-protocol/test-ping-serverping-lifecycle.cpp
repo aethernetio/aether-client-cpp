@@ -384,9 +384,16 @@ void test_TransportRestreamBeforeLateRecoveryDoesNotClearQuarantine() {
   TEST_ASSERT_TRUE(sc->quarantine());
   auto* cc = sc->client_connection();
   TEST_ASSERT_NOT_NULL(cc);
+  auto const* ping = PingCloudServersTestAccess::ClientPingPtr(*h.ping_cloud, sid);
+  TEST_ASSERT_NOT_NULL(ping);
+  auto const context = ping->context_id();
   cc->Restream();
   h.ctx.Advance(std::chrono::milliseconds{20});
-  DeliverPingAck(h, sid);
+  // The original transport has been destroyed. Deliver the late Ack to
+  // the still-live API, using the tag from the original request.
+  TEST_ASSERT_EQUAL_PTR(cc, sc->client_connection());
+  cc->client_safe_api().OnResponseFor(PackedSize{context});
+  cc->client_safe_api().PingAck();
   h.ctx.Advance(std::chrono::milliseconds{50});
   TEST_ASSERT_TRUE(sc->quarantine());
 }

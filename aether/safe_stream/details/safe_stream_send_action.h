@@ -149,6 +149,14 @@ class SafeStreamSendAction {
     sending_buffer_.Erase(confirm_index + 1);
     sending_chunks_.RemoveUpTo(confirm_index);
     sending_chunks_.set_buffer_begin(sending_buffer_.begin());
+    // Acknowledging a recovery probe proves that the path is usable again.
+    // Resume the outstanding window instead of probing one failed chunk
+    // per timeout. New writes remain behind the unacknowledged prefix.
+    if (preserve_on_retry_limit_ && !sending_chunks_.empty() &&
+        sending_chunks_.front().repeat_count >= max_repeat_count_ &&
+        sending_buffer_.begin() != last_sent_) {
+      retry_ = IndexRangeType{sending_buffer_.begin(), last_sent_ - 1};
+    }
     // enqueue to send new chunks, because data on the go size reduced
     EnqueueSend();
     // re-enqueu repeat timer for next waiting chunks

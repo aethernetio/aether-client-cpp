@@ -204,8 +204,10 @@ void test_SafeStreamInitHandshake() {
   TEST_ASSERT_TRUE(send_data.IsOk());
   expected_range = send_data.value();
 
-  ctx.Update(Now());
-  ctx.Update(Now() + config.send_ack_timeout + kTick);
+  auto epoch = Now();
+  ctx.Update(epoch);
+  ctx.Update(epoch += kTick);
+  ctx.Update(epoch += config.send_ack_timeout + kTick);
 
   // test received data
   TEST_ASSERT_EQUAL(test_data.size(), received.size());
@@ -327,6 +329,7 @@ void test_SafeStreamReInitReceiver() {
 
   auto epoch = Now();
   ctx.Update(epoch);
+  ctx.Update(epoch += kTick);
   ctx.Update(epoch += config.send_ack_timeout + kTick);
 
   // test received data
@@ -351,6 +354,7 @@ void test_SafeStreamReInitReceiver() {
   expected_range = send_data2.value();
 
   ctx.Update(epoch);
+  ctx.Update(epoch += kTick);
   ctx.Update(epoch += config.send_ack_timeout + kTick);
 
   // test received data
