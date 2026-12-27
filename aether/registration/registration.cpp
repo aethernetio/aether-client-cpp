@@ -41,12 +41,18 @@ namespace ae {
 Registration::Registration(AeContext const& ae_context,
                            Ptr<RegistrationCloud> const& reg_cloud,
                            Uid parent_uid)
+    : Registration{ae_context, reg_cloud, parent_uid, {}, {}, std::nullopt} {}
+
+Registration::Registration(AeContext const& ae_context,
+                           Ptr<RegistrationCloud> const& reg_cloud,
+                           Uid parent_uid, RegistrationCryptoProvider provider,
+                           Key master_key, std::optional<TimePoint> expires_at)
     : Action{ae_context},
       ae_context_{ae_context},
       parent_uid_{std::move(parent_uid)},
       protocol_context_{ae_context_},
       root_crypto_provider_{},
-      global_crypto_provider_{},
+      global_crypto_provider_{std::move(provider)},
 
       client_root_api_{ae_context_.event_system(),
                        *root_crypto_provider_.decryptor(),
@@ -59,6 +65,8 @@ Registration::Registration(AeContext const& ae_context,
       response_timeout_{std::chrono::seconds(20)},
       sign_pk_{Crypto::ptr{ae_context_.aether().crypto}
                    ->signs_pk_[kDefaultSignatureMethod]},
+      master_key_{std::move(master_key)},
+      expires_at_{expires_at},
       registration_event_{ae_context_} {
   AETHER_TELE_INFO(RegisterStarted);
 
@@ -91,7 +99,9 @@ Registration::Registration(AeContext const& ae_context,
         pow_params_ = params;
         aether_global_key_ = params.global_key.key;
         global_crypto_provider_.SetEncryptionKey(aether_global_key_);
-        master_key_ = global_crypto_provider_.GetDecryptionKey();
+        if (!expires_at_) {
+          master_key_ = global_crypto_provider_.GetDecryptionKey();
+        }
         MakeRegistration();
       });
 
@@ -171,6 +181,13 @@ void Registration::MakeRegistration() {
   auto proofs = ProofOfWork::ComputeProofOfWork(
       pow_params_.pool_size, pow_params_.salt, pow_params_.password_suffix,
       pow_params_.max_hash_value);
+
+  // The grant may expire while the server is selected or proof is computed.
+  if (expires_at_ && Now() >= *expires_at_) {
+    registration_event_.Emit(Error{1});
+    Finish();
+    return;
+  }
 
   auto api_context =
       ApiContext<RegistrationRootApi>{server_reg_root_api_, protocol_context_};

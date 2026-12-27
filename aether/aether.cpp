@@ -24,6 +24,10 @@
 #include "aether/server.h"
 
 #include "aether/registration/registration.h"
+
+#if AE_SUPPORT_REGISTRATION && AE_CRYPTO_SYNC == AE_CHACHA20_POLY1305
+#  include <sodium.h>
+#endif
 #include "aether/work_cloud.h"
 
 #include "aether/tele.h"
@@ -177,6 +181,89 @@ SelectClientAction& Aether::MakeSelectClient(Registration& registration,
                                                       registration, client_id));
   assert(ok);
   return *it->second;
+}
+
+struct PreparedRegistration::State {
+  Aether* owner;
+  std::string client_id;
+  Uid parent_uid;
+  RegistrationCryptoProvider provider;
+  Key master_key;
+  std::string fingerprint;
+  std::optional<TimePoint> expires_at;
+};
+
+PreparedRegistration::PreparedRegistration(std::unique_ptr<State> state)
+    : state_{std::move(state)} {}
+PreparedRegistration::PreparedRegistration(PreparedRegistration&&) noexcept = default;
+PreparedRegistration& PreparedRegistration::operator=(PreparedRegistration&&) noexcept = default;
+PreparedRegistration::~PreparedRegistration() = default;
+
+PreparedRegistration::operator bool() const noexcept {
+  return state_ && (!state_->expires_at || Now() < *state_->expires_at);
+}
+
+std::string PreparedRegistration::Fingerprint() const {
+  return *this ? state_->fingerprint : std::string{};
+}
+
+bool PreparedRegistration::SetExpiration(TimePoint expires_at) {
+  if (!state_ || state_->expires_at || expires_at <= Now()) {
+    Cancel();
+    return false;
+  }
+  state_->expires_at = expires_at;
+  return true;
+}
+
+void PreparedRegistration::Cancel() noexcept { state_.reset(); }
+
+PreparedRegistration Aether::PrepareRegistration(
+    std::string const& client_id, Uid parent_uid) {
+#if AE_CRYPTO_SYNC == AE_CHACHA20_POLY1305
+  if (client_id.empty() || parent_uid.empty() || clients_.contains(client_id) ||
+      registrations_.contains(client_id) || FindSelectClientAction(client_id)) {
+    return PreparedRegistration{nullptr};
+  }
+  auto state = std::make_unique<PreparedRegistration::State>();
+  state->owner = this;
+  state->client_id = client_id;
+  state->parent_uid = parent_uid;
+  state->master_key = state->provider.GetDecryptionKey();
+  if (state->master_key.Index() != CryptoKeyType::kSodiumChacha20Poly1305) {
+    return PreparedRegistration{nullptr};
+  }
+  unsigned char digest[crypto_hash_sha256_BYTES];
+  crypto_hash_sha256(digest, state->master_key.Data(), state->master_key.Size());
+  char hex[sizeof(digest) * 2 + 1];
+  sodium_bin2hex(hex, sizeof(hex), digest, sizeof(digest));
+  state->fingerprint = hex;
+  return PreparedRegistration{std::move(state)};
+#else
+  static_cast<void>(client_id);
+  static_cast<void>(parent_uid);
+  return PreparedRegistration{nullptr};
+#endif
+}
+
+Registration* Aether::RegisterClient(PreparedRegistration&& prepared) {
+  auto state = std::move(prepared.state_);
+  if (!state || state->owner != this || !state->expires_at ||
+      *state->expires_at <= Now() || clients_.contains(state->client_id) ||
+      registrations_.contains(state->client_id) ||
+      FindSelectClientAction(state->client_id)) {
+    return nullptr;
+  }
+  auto reg_cloud = registration_cloud.Load();
+  if (!reg_cloud) {
+    return nullptr;
+  }
+  auto& reg = registrations_[state->client_id];
+  reg.reset(new Registration{AeContext{*this}, reg_cloud, state->parent_uid,
+                             std::move(state->provider), std::move(state->master_key),
+                             state->expires_at});
+  MakeSelectClient(*reg, state->client_id);
+  return reg.get();
 }
 
 Registration& Aether::RegisterClient(std::string const& client_id,

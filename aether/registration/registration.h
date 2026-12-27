@@ -49,6 +49,12 @@ class Registration : Action {
   RegistrationEvent const& registration();
 
  private:
+  friend class Aether;
+  Registration(AeContext const& ae_context,
+               Ptr<RegistrationCloud> const& reg_cloud, Uid parent_uid,
+               RegistrationCryptoProvider provider, Key master_key,
+               std::optional<TimePoint> expires_at);
+
   void InitConnection();
   void Restream();
   void Run();
@@ -80,6 +86,7 @@ class Registration : Action {
   Key aether_global_key_;
   std::vector<ServerId> client_cloud_;
   Key master_key_;
+  std::optional<TimePoint> expires_at_;
   Uid client_uid_;
   Uid ephemeral_uid_;
 

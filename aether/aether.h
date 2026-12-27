@@ -17,7 +17,9 @@
 #ifndef AETHER_AETHER_H_
 #define AETHER_AETHER_H_
 
+#include <chrono>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "aether-objects/obj/obj.h"
@@ -38,6 +40,29 @@ class ActionProcessor;
 class RegistrationCloud;
 class RegistrationCloud;
 class TeleStatistics;
+
+#if AE_SUPPORT_REGISTRATION
+// A single-use, local registration. Preparing it does not start a connection.
+class PreparedRegistration {
+ public:
+  PreparedRegistration(PreparedRegistration&&) noexcept;
+  PreparedRegistration& operator=(PreparedRegistration&&) noexcept;
+  ~PreparedRegistration();
+
+  explicit operator bool() const noexcept;
+  // Lowercase SHA-256 hex, or an empty string for an invalid preparation.
+  std::string Fingerprint() const;
+  // Set once from the enrollment response before submitting the registration.
+  bool SetExpiration(std::chrono::system_clock::time_point expires_at);
+  void Cancel() noexcept;
+
+ private:
+  friend class Aether;
+  struct State;
+  explicit PreparedRegistration(std::unique_ptr<State> state);
+  std::unique_ptr<State> state_;
+};
+#endif
 
 class Aether : public Obj {
   AE_OBJECT(Aether, Obj, 0)
@@ -101,6 +126,14 @@ class Aether : public Obj {
 
  public:
   Registration& RegisterClient(std::string const& client_id, Uid parent_uid);
+
+  // For a new client on the SODIUM profile. No automatic registration.
+  [[nodiscard]] PreparedRegistration PrepareRegistration(
+      std::string const& client_id, Uid parent_uid);
+  // Consumes the preparation even on failure. Returns nullptr for an invalid,
+  // expired, unapproved or already registered client. On success, SelectClient
+  // joins the same action and stores the client through the normal profile path.
+  Registration* RegisterClient(PreparedRegistration&& prepared);
 
  private:
   std::map<std::string, std::unique_ptr<Registration>> registrations_;
