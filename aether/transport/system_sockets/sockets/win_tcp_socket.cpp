@@ -101,12 +101,8 @@ ISocket& WinTcpSocket::Connect(AddressPort const& destination,
   assert(socket_ != INVALID_SOCKET);
 
   connected_cb_ = std::move(connected_cb);
-  bool already_polled = false;
 
   ae_defer[&]() {
-    if (!already_polled) {
-      Poll();
-    }
     connected_cb_(connection_state_);
   };
 
@@ -158,13 +154,11 @@ ISocket& WinTcpSocket::Connect(AddressPort const& destination,
     addr.data.ipv4.sin_port = htons(static_cast<unsigned short>(port));
     initial_data = proxy_header_;
     initial_size = sizeof(proxy_header_);
-    // Loopback ConnectEx can complete before the normal deferred Poll().
-    // Associate with IOCP first so that completion cannot be lost.
-    connection_state_ = ConnectionState::kConnecting;
-    Poll();
-    already_polled = true;
   }
 #  endif
+  // Associate before ConnectEx so immediate completion reaches the poller.
+  connection_state_ = ConnectionState::kConnecting;
+  Poll();
   if (!connect_ex(socket_, addr.addr(), static_cast<int>(addr.size),
                   initial_data, initial_size, NULL, &conn_overlapped_)) {
     auto err_code = WSAGetLastError();
@@ -176,7 +170,6 @@ ISocket& WinTcpSocket::Connect(AddressPort const& destination,
   }
 
   AETHER_TELED_DEBUG("Wait connection");
-  connection_state_ = ConnectionState::kConnecting;
   return *this;
 }
 
