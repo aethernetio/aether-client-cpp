@@ -70,6 +70,7 @@ struct Fixture {
   Client::ptr client;
   Works trusted;
   std::map<ServerId, unsigned> writes;
+  std::map<ServerId, std::weak_ptr<ClientServerConnection>> verified;
   TimePoint now{Now()};
 
   Fixture() {
@@ -106,6 +107,7 @@ struct Fixture {
   bool Reply(ServerId id, Uid subject, Uid parent) {
     auto conn = client->server_connection_manager().FindInCache(id);
     if (!conn || writes.at(id) != 1) return false;
+    verified[id] = conn;
     ProtocolContext protocol{context.scheduler(), context.event_system()};
     DataBuffer data{52};
     data.insert(data.end(), parent.value.begin(), parent.value.end());
@@ -161,6 +163,18 @@ int main() {
   std::cout << "PASS WSS-only routing\n";
 #endif
   if (!good->client || !Check(good->trusted, *good, true)) return 1;
+  auto& cloud = good->client->cloud_connection();
+  if (cloud.selected_servers().size() != 3 || good->client->IsAetherOnline()) {
+    return 12;
+  }
+  for (auto* server : cloud.selected_servers()) {
+    auto* connection = server->client_connection();
+    if (!connection || !connection->stream_info().is_writable ||
+        connection != good->verified.at(server->server_id()).lock().get()) {
+      return 13;
+    }
+  }
+  std::cout << "PASS verified connections reused, awaiting PingAck\n";
   std::cout << "PASS 24,20,21: three separate GetParent responses\n";
   for (ServerId id : {20, 21, 24}) {
     auto parent = std::make_unique<Fixture>();

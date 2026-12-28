@@ -197,6 +197,9 @@ void WorkParentCheck::Complete(bool accepted) {
     }
   }
   completion_ = context_.scheduler().Task([this, accepted]() {
+    // The connection manager caches weak references. Let the normal cloud
+    // take ownership while the verified connections are still alive.
+    if (accepted) client_->cloud_connection();
     probes_.clear();
     result_event_.Emit(accepted);
     Finish();
