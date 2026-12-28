@@ -5,6 +5,7 @@
 
 #include "aether-objects/domain_storage/ram_domain_storage.h"
 #include "aether-objects/obj/domain.h"
+#include "aether/access_points/filter_endpoints.h"
 #include "aether/aether.h"
 #include "aether/adapter_registry.h"
 #include "aether/client.h"
@@ -139,6 +140,19 @@ bool Check(Works const& trusted, Fixture& fixture, bool expected,
 
 int main() {
   auto good = std::make_unique<Fixture>();
+#if defined(AE_WSS_ONLY) && AE_WSS_ONLY
+  auto endpoint = good->trusted.at(20);
+  auto enabled = [](Endpoint const& address) {
+    return FilterProtocol<Protocol::kTcp, Protocol::kUdp, Protocol::kWebSocket,
+                          Protocol::kWebSocketSecure>(address);
+  };
+  if (!enabled(endpoint)) return 9;
+  for (auto protocol : {Protocol::kTcp, Protocol::kUdp, Protocol::kWebSocket}) {
+    endpoint.protocol = protocol;
+    if (enabled(endpoint)) return 10;
+  }
+  std::cout << "PASS WSS-only routing\n";
+#endif
   if (!good->client || !Check(good->trusted, *good, true)) return 1;
   std::cout << "PASS 24,20,21: three separate GetParent responses\n";
   for (ServerId id : {20, 21, 24}) {

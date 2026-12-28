@@ -57,6 +57,12 @@ template <Protocol... supported_protocols>
 bool FilterProtocol(Endpoint const& address) {
   auto protocol = address.protocol;
 
+#if defined(AE_WSS_ONLY) && AE_WSS_ONLY
+  if (protocol != Protocol::kWebSocketSecure) {
+    return false;
+  }
+#endif
+
 #if !AE_SUPPORT_WEBSOCKET || (!defined(__EMSCRIPTEN__) && !defined(AE_NATIVE_WEBSOCKET))
   if (protocol == Protocol::kWebSocket || protocol == Protocol::kWebSocketSecure) {
     return false;
