@@ -199,7 +199,20 @@ void WorkParentCheck::Complete(bool accepted) {
   completion_ = context_.scheduler().Task([this, accepted]() {
     // The connection manager caches weak references. Let the normal cloud
     // take ownership while the verified connections are still alive.
-    if (accepted) client_->cloud_connection();
+    if (accepted) {
+#if defined(AE_WSS_ONLY) && AE_WSS_ONLY
+      // A service can receive its first Pong well after the default 5 s.
+      // Keep the response and presence windows consistent for this profile.
+      constexpr Duration service_timeout{std::chrono::seconds{20}};
+      auto policy = client_->connectivity_policy().Load();
+      policy->SetOfflineDetectionTimeout(
+          std::max(policy->offline_detection_timeout(), service_timeout));
+      for (auto& [id, probe] : probes_) {
+        probe.connection->verified_service_ping_timeout_ = service_timeout;
+      }
+#endif
+      client_->cloud_connection();
+    }
     probes_.clear();
     result_event_.Emit(accepted);
     Finish();

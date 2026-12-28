@@ -160,6 +160,10 @@ auto PingCloudServers::ServerPing::MakePing() {
               [this]() { ChannelChanged(); });
       auto timeout = c->ResponseTimeout();
       if (auto endpoint = c->endpoint();
+          endpoint && endpoint->protocol == Protocol::kWebSocketSecure) {
+        timeout = std::max(timeout, cc->verified_service_ping_timeout_);
+      }
+      if (auto endpoint = c->endpoint();
           endpoint && endpoint->protocol == Protocol::kUdp) {
         // Even on loopback, the measured RTT can be shorter than a single
         // receive interval. Allow one periodic retry before quarantine.

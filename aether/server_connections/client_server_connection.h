@@ -105,6 +105,9 @@ class ClientServerConnection {
   ServerConnection& server_connection();
 
  private:
+  friend class WorkParentCheck;
+  friend class PingCloudServers;
+
   void OutData(DataBuffer const& data);
 
   AeContext ae_context_;
@@ -120,6 +123,8 @@ class ClientServerConnection {
   client_server_connection_internal::RegisteredServerUdpProbe udp_probe_;
   client_server_connection_internal::BufferedServerConnection
       server_connection_;
+  // Runtime-only: never carry a verification over to a replacement connection.
+  Duration verified_service_ping_timeout_{};
 };
 }  // namespace ae
 
