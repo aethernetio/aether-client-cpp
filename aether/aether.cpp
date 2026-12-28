@@ -112,6 +112,20 @@ SelectClientAction& Aether::SelectClient([[maybe_unused]] Uid parent_uid,
 #endif
 }
 
+Client::ptr Aether::SelectExistingClient(std::string const& client_id,
+                                         Uid expected_uid,
+                                         Uid expected_parent_uid) {
+  if (client_id.empty() || expected_uid.empty() || expected_parent_uid.empty()) {
+    return {};
+  }
+  auto client = FindClient(client_id);
+  if (!client || client->id() != client_id || client->uid() != expected_uid ||
+      client->parent_uid() != expected_parent_uid) {
+    return {};
+  }
+  return client;
+}
+
 void Aether::StoreServer(Server::ptr s) {
   s.SetFlags(ObjFlags::kUnloadedByDefault);
   servers_.insert({s->server_id, std::move(s)});
