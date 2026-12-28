@@ -215,6 +215,7 @@ list(APPEND aether_srcs
 
 list(APPEND aether_srcs
             "connection_manager/peer_presence_query.cpp"
+            "connection_manager/work_parent_check.cpp"
             "connection_manager/get_cloud_aether.cpp"
             "connection_manager/client_cloud_manager.cpp"
             "connection_manager/server_connection_manager.cpp")
