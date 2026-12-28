@@ -61,9 +61,13 @@ WorkParentCheck::WorkParentCheck(AeContext const& context, ObjPtr<Client> client
       trusted_{trusted},
       result_event_{context} {
   start_ = context_.scheduler().Task([this, timeout]() {
+    started_ = std::chrono::steady_clock::now();
+    for (auto id : kRequiredWorks) diagnostics_.try_emplace(id);
     if (timeout <= Duration::zero()) return Complete(false);
-    deadline_ = context_.scheduler().DelayedTask([this]() { Complete(false); },
-                                                timeout);
+    deadline_ = context_.scheduler().DelayedTask([this]() {
+      timed_out_ = true;
+      Complete(false);
+    }, timeout);
     Start();
   });
 }
@@ -80,15 +84,25 @@ void WorkParentCheck::Start() {
   auto const& servers = cloud->servers();
   for (auto const& [id, endpoint] : trusted_) {
     auto it = servers.find(id);
-    if (it == servers.end()) return Complete(false);
+    if (it == servers.end()) {
+      Record(id, Stage::kDescriptorRejected);
+      return Complete(false);
+    }
     auto server = it->second.server.Load();
-    if (!server || !TrustedServer(*server, id, endpoint)) return Complete(false);
+    if (!server || !TrustedServer(*server, id, endpoint)) {
+      Record(id, Stage::kDescriptorRejected);
+      return Complete(false);
+    }
   }
   auto& manager = client_->server_connection_manager();
   for (auto const& [id, endpoint] : trusted_) {
     auto& probe = probes_[id];
+    Record(id, Stage::kConnecting);
     probe.connection = manager.CreateConnection(servers.at(id).server.Load());
-    if (!probe.connection) return Complete(false);
+    if (!probe.connection) {
+      Record(id, Stage::kLinkFailed);
+      return Complete(false);
+    }
     probe.stream = probe.connection->stream_update_event().Subscribe(
         [this, id]() { OnStream(id); });
   }
@@ -100,19 +114,29 @@ void WorkParentCheck::OnStream(ServerId id) {
   auto& probe = probes_.at(id);
   auto& connection = *probe.connection;
   auto info = connection.stream_info();
-  if (info.link_state == LinkState::kLinkError) return Complete(false);
+  if (info.link_state == LinkState::kLinkError) {
+    Record(id, Stage::kLinkFailed);
+    return Complete(false);
+  }
   if (!info.is_writable) return;
   auto channel = connection.server_connection().current_channel();
-  if (!channel) return Complete(false);
-  auto endpoint = channel->endpoint();
-  if (!endpoint || !Matches(trusted_.at(id), *endpoint)) return Complete(false);
+  auto endpoint = channel ? channel->endpoint() : std::nullopt;
+  if (!endpoint || !Matches(trusted_.at(id), *endpoint)) {
+    Record(id, Stage::kChannelRejected);
+    return Complete(false);
+  }
   if (probe.requested) return;
   probe.requested = true;
+  Record(id, Stage::kWriting);
   probe.response = connection.client_safe_api().by_uid().reply_event().Subscribe(
       [this, id](Uid target, ServerApiByUidClient::Reply const& reply) {
         auto const* parent = std::get_if<ServerApiByUidClient::Parent>(&reply);
         if (completed_ || !parent) return;
-        if (target != uid_ || parent->uid != parent_) return Complete(false);
+        if (target != uid_ || parent->uid != parent_) {
+          Record(id, target != uid_ ? Stage::kWrongSubject : Stage::kWrongParent);
+          return Complete(false);
+        }
+        Record(id, Stage::kConfirmed);
         probes_.at(id).confirmed = true;
         if (std::all_of(probes_.begin(), probes_.end(), [](auto const& entry) {
               return entry.second.confirmed;
@@ -126,15 +150,52 @@ void WorkParentCheck::OnStream(ServerId id) {
                              [](auto& target) { target->GetParent(); }});
       });
   if (completed_) return;
-  probe.write = write.status_event().Subscribe([this](WriteAction::Status status) {
-    if (status != WriteAction::Status::kSuccess) Complete(false);
+  probe.write = write.status_event().Subscribe([this, id](WriteAction::Status status) {
+    if (completed_) return;
+    if (status != WriteAction::Status::kSuccess) {
+      Record(id, Stage::kWriteFailed);
+      return Complete(false);
+    }
+    if (!probes_.at(id).confirmed) Record(id, Stage::kAwaitingParent);
   });
+}
+
+char const* WorkParentCheck::StageName(Stage stage) noexcept {
+  switch (stage) {
+    case Stage::kPending: return "PENDING";
+    case Stage::kDescriptorRejected: return "DESCRIPTOR_REJECTED";
+    case Stage::kConnecting: return "CONNECTING";
+    case Stage::kLinkFailed: return "LINK_FAILED";
+    case Stage::kChannelRejected: return "CHANNEL_REJECTED";
+    case Stage::kWriting: return "WRITING";
+    case Stage::kWriteFailed: return "WRITE_FAILED";
+    case Stage::kAwaitingParent: return "AWAITING_PARENT";
+    case Stage::kWrongSubject: return "WRONG_SUBJECT";
+    case Stage::kWrongParent: return "WRONG_PARENT";
+    case Stage::kConfirmed: return "CONFIRMED";
+  }
+  return "UNKNOWN";
+}
+
+void WorkParentCheck::Record(ServerId id, Stage stage) {
+  auto& diagnostic = diagnostics_.at(id);
+  diagnostic.stage = stage;
+  diagnostic.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started_).count();
 }
 
 void WorkParentCheck::Complete(bool accepted) {
   if (completed_) return;
   completed_ = true;
   deadline_.Reset();
+  for (auto const& [id, probe] : probes_) {
+    if (!probe.connection) continue;
+    auto const& stats = probe.connection->server_connection().transport_statistics();
+    auto it = stats.find(trusted_.at(id));
+    if (it != stats.end()) {
+      diagnostics_.at(id).received_packets = it->second.received_messages;
+    }
+  }
   completion_ = context_.scheduler().Task([this, accepted]() {
     probes_.clear();
     result_event_.Emit(accepted);

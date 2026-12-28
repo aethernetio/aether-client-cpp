@@ -132,7 +132,14 @@ bool Check(Works const& trusted, Fixture& fixture, bool expected,
       return false;
     }
     fixture.Tick();
-    if (result) return *result == expected && (id == bad_id || id == 21);
+    if (result) {
+      using Stage = WorkParentCheck::Stage;
+      auto const& diagnostic = check.diagnostics().at(id);
+      auto const stage = expected ? Stage::kConfirmed :
+          (wrong_subject ? Stage::kWrongSubject : Stage::kWrongParent);
+      return *result == expected && (id == bad_id || id == 21) &&
+             !check.timed_out() && diagnostic.stage == stage;
+    }
   }
   return false;
 }
@@ -185,6 +192,14 @@ int main() {
   if (!timeout->Reply(20, kSubject, kParent) ||
       !timeout->Reply(21, kSubject, kParent)) return 7;
   for (int i = 0; i < 10; ++i) timeout->Tick();
-  if (result != false) return 8;
+  if (result != false || !check.timed_out()) return 8;
+  auto const& diagnostics = check.diagnostics();
+  using Stage = WorkParentCheck::Stage;
+  if (diagnostics.at(20).stage != Stage::kConfirmed ||
+      diagnostics.at(21).stage != Stage::kConfirmed ||
+      diagnostics.at(24).stage != Stage::kAwaitingParent ||
+      diagnostics.at(24).received_packets != 0 ||
+      std::string_view{WorkParentCheck::StageName(diagnostics.at(24).stage)} !=
+          "AWAITING_PARENT") return 11;
   std::cout << "PASS missing WORK 24 times out\n";
 }
