@@ -65,6 +65,7 @@ For production builds, pin `GIT_TAG` to a reviewed commit SHA until versioned re
 
 | Option | Default for a root build | Purpose |
 | --- | ---: | --- |
+| `AE_SODIUM_ONLY` | `OFF` | Require the Sodium profile and omit libhydrogen |
 | `AE_BUILD_EXAMPLES` | `ON` | Build bundled examples |
 | `AE_BUILD_TESTS` | `ON` | Build tests |
 | `AE_BUILD_TOOLS` | `ON` | Build SDK tools |
@@ -73,6 +74,11 @@ For production builds, pin `GIT_TAG` to a reviewed commit SHA until versioned re
 | `AE_FILTRATION` | `OFF` | Enable filtration mode |
 | `USER_CONFIG` | empty | Path to a user configuration header |
 | `FS_INIT` | empty | Path to generated saved-state data |
+
+Pass `-DAE_SODIUM_ONLY=ON` to build with the SDK default Sodium profile or
+a matching `USER_CONFIG`. CMake rejects a conflicting profile before fetching
+crypto dependencies. This mode skips the libhydrogen package, provider sources
+and public link dependency. The option does not override the selected profile.
 
 Set `AE_DNS_BACKEND` in `USER_CONFIG` to choose a resolver.
 

@@ -55,6 +55,7 @@ else()
   set(AE_ROOT_PORJECT Off)
 endif()
 
+option(AE_SODIUM_ONLY "Require the Sodium profile and omit libhydrogen" OFF)
 option(AE_SUPPORT_RAW_BALANCER "Enable shared Raw send balancing by default" OFF)
 option(AE_SUPPORT_ADAPTIVE_DATAGRAM "Build adaptive datagram streams" ON)
 option(AE_DISTILLATION "Build aether in distillation mode" On)
@@ -77,6 +78,7 @@ set(AE_REG_CLOUD_ADDR "" CACHE STRING "Address of the registration cloud")
 
 message(STATUS "Aether build options:
    AE_ROOT_PORJECT=${AE_ROOT_PORJECT}
+   AE_SODIUM_ONLY=${AE_SODIUM_ONLY}
    AE_SUPPORT_RAW_BALANCER (default) = ${AE_SUPPORT_RAW_BALANCER}
    AE_ENABLE_STREAM_HIERARCHY=${AE_ENABLE_STREAM_HIERARCHY}
    AE_SUPPORT_ADAPTIVE_DATAGRAM=${AE_SUPPORT_ADAPTIVE_DATAGRAM}
@@ -113,9 +115,34 @@ include(cmake/CPM.cmake)
 
 option(AE_BUILD_LZ4_BLOCK_CODEC "Expose the reusable LZ4 block codec target" OFF)
 
+include(CheckCXXSourceCompiles)
+function(ae_require_sodium_profile)
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(USER_CONFIG)
+    set(CMAKE_REQUIRED_DEFINITIONS "-DUSER_CONFIG=\"${USER_CONFIG}\"")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${USER_CONFIG}")
+  endif()
+  unset(AE_CONFIG_USES_SODIUM CACHE)
+  check_cxx_source_compiles([=[
+    #include "aether/config.h"
+    static_assert(AE_CRYPTO_ASYNC == AE_SODIUM_BOX_SEAL &&
+                  AE_CRYPTO_SYNC == AE_CHACHA20_POLY1305 &&
+                  AE_SIGNATURE == AE_ED25519 && AE_KDF == AE_SODIUM_KDF &&
+                  AE_CRYPTO_HASH == AE_BLAKE2B, "Expected the Sodium profile");
+    int main() {}
+  ]=] AE_CONFIG_USES_SODIUM)
+  if(NOT AE_CONFIG_USES_SODIUM)
+    message(FATAL_ERROR "AE_SODIUM_ONLY requires the Sodium profile in USER_CONFIG or the SDK defaults")
+  endif()
+endfunction()
+
+if(AE_SODIUM_ONLY)
+  ae_require_sodium_profile()
+endif()
+
 # Keep the message codec selectable entirely through USER_CONFIG. Do not
 # fetch or link LZ4 for SDK builds that only send uncompressed messages.
-include(CheckCXXSourceCompiles)
 function(ae_check_message_lz4)
   set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
   set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -163,17 +190,19 @@ CPMAddPackage(
   OPTIONS "ENABLE_INSTALL ${AE_INSTALL}"
   EXCLUDE_FROM_ALL FALSE
 )
-# TODO: libhydrogen newer than bbca575 is not compatible with used in aether server
-CPMAddPackage(
-  NAME libhydrogen
-  GIT_REPOSITORY "https://github.com/jedisct1/libhydrogen.git"
-  GIT_TAG "bbca575b62510bfdc6dd927a4bfa7df4a51cb846"
-  GIT_CONFIG "core.autocrlf=false"
-  PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn
-                "${CMAKE_CURRENT_LIST_DIR}/third_party/libhydrogen.patch"
-  OPTIONS "ENABLE_INSTALL ${AE_INSTALL}"
-  EXCLUDE_FROM_ALL FALSE
-)
+if(NOT AE_SODIUM_ONLY)
+  # TODO: libhydrogen newer than bbca575 is not compatible with used in aether server
+  CPMAddPackage(
+    NAME libhydrogen
+    GIT_REPOSITORY "https://github.com/jedisct1/libhydrogen.git"
+    GIT_TAG "bbca575b62510bfdc6dd927a4bfa7df4a51cb846"
+    GIT_CONFIG "core.autocrlf=false"
+    PATCH_COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn
+                  "${CMAKE_CURRENT_LIST_DIR}/third_party/libhydrogen.patch"
+    OPTIONS "ENABLE_INSTALL ${AE_INSTALL}"
+    EXCLUDE_FROM_ALL FALSE
+  )
+endif()
 CPMAddPackage(
   NAME libsodium
   GIT_REPOSITORY "https://github.com/jedisct1/libsodium.git"
@@ -371,13 +400,15 @@ target_link_libraries(${TARGET_NAME} PUBLIC
                                       aether-tele
                                       bcrypt
                                       sodium
-                                      hydrogen
                                       gcem
                                       etl
                                       stdexec
                                       ae-numeric
                                       aether::miscpp
                                       aether::objects)
+if(NOT AE_SODIUM_ONLY)
+  target_link_libraries(${TARGET_NAME} PUBLIC hydrogen)
+endif()
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 file(GLOB_RECURSE ae_tele_catalog_inputs CONFIGURE_DEPENDS

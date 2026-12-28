@@ -186,9 +186,12 @@ list(APPEND aether_srcs
             "crypto/async_crypto_provider.cpp"
             "crypto/sodium/sodium_async_crypto_provider.cpp"
             "crypto/sodium/sodium_sync_crypto_provider.cpp"
-            "crypto/hydrogen/hydro_async_crypto_provider.cpp"
-            "crypto/hydrogen/hydro_sync_crypto_provider.cpp"
             )
+if(NOT AE_SODIUM_ONLY)
+  list(APPEND aether_srcs
+              "crypto/hydrogen/hydro_async_crypto_provider.cpp"
+              "crypto/hydrogen/hydro_sync_crypto_provider.cpp")
+endif()
 
 list(APPEND aether_srcs
             "work_cloud_api/work_server_api/login_api.cpp"
