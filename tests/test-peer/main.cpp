@@ -235,6 +235,18 @@ void test_DeliveryDeduplicatesAcrossRoutes() {
   TEST_ASSERT_FALSE(window.Accept(sender, message));
   message.epoch = RandomPeerToken();
   TEST_ASSERT_TRUE(window.Accept(sender, message));
+  message.number += 255;
+  TEST_ASSERT_TRUE(window.Accept(sender, message));
+  message.number -= 255;
+  TEST_ASSERT_FALSE(window.Accept(sender, message));
+  ++message.number;
+  TEST_ASSERT_TRUE(window.Accept(sender, message));
+  message.number += 256;
+  TEST_ASSERT_TRUE(window.Accept(sender, message));
+  message.number += (std::uint64_t{1} << 32);
+  TEST_ASSERT_TRUE(window.Accept(sender, message));
+  --message.number;
+  TEST_ASSERT_TRUE(window.Accept(sender, message));
 }
 void test_MalformedPacketsAreRejected() {
   for (unsigned size = 0; size < 150; ++size) {
