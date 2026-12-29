@@ -75,6 +75,7 @@ class Registration : Action {
   RootServerSelectStream root_server_select_stream_;
 
   Duration response_timeout_;
+  TaskSubscription preflight_deadline_;
   Subscription server_pub_key_sub_;
   Subscription pow_params_sub_;
   Subscription reg_direct_sub_;

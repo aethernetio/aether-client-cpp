@@ -100,11 +100,13 @@ class AuthorizedApi : public DeclareApi<AuthorizedApi> {
   void ProbePacket(std::int32_t test_id, std::int32_t sequence, DataBuffer const& payload);
   void RequestProbeReport(std::int32_t test_id, std::int32_t first_sequence, std::int32_t count);
   void GetAlias();
+  void Inbox(Uid const& request, Uid const& receiver, std::string const& action,
+             std::string const& scope, Uid const& source, std::int32_t depth);
   void SetAlias(Uid const& alias);
 
   void PublishWebRtcSession(WebRtcSession const& session);
 
-  API_LIST(METHOD(5, Client), METHOD(41, PublishWebRtcSession),
+  API_LIST(METHOD(73, Inbox), METHOD(5, Client), METHOD(41, PublishWebRtcSession),
            METHOD(3, BackId),
            METHOD(37, SendMulticast),
            METHOD(39, SendMessageWithResult),

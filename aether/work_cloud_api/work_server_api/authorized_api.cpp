@@ -18,6 +18,12 @@
 
 namespace ae {
 
+void AuthorizedApi::Inbox(Uid const& request, Uid const& receiver,
+                          std::string const& action, std::string const& scope,
+                          Uid const& source, std::int32_t depth) {
+  ClientMethod<&AuthorizedApi::Inbox>(request, receiver, action, scope, source, depth);
+}
+
 void ServerApiByUid::GetBalance() {
   ClientMethod<&ServerApiByUid::GetBalance>();
 }

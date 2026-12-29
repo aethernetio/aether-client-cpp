@@ -50,6 +50,8 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
   void ChangeParent(Uid const& uid);
   void ChangeAlias(Uid const& uid);
   void NewChildren(std::vector<Uid> const& uids);
+  void SendInbox(Uid request, Uid receiver, std::string error, Uid parent,
+                 std::int32_t depth, std::vector<InboxRule> rules);
   void SendMessages(std::vector<AeMessage> const& messages);
 
   void SendServerDescriptor(ServerDescriptor const& server_descriptor);
@@ -129,7 +131,7 @@ class ClientApiSafe : public DeclareApi<ClientApiSafe> {
 
   auto const& work_reply_event() const { return work_reply_event_; }
 
-  API_LIST(METHOD(23, ProbeReport),
+  API_LIST(METHOD(85, SendInbox), METHOD(23, ProbeReport),
            METHOD(27, SendAddToAccessGroupResult),
            METHOD(28, SendRemoveFromAccessGroupResult),
            METHOD(30, SendAccessGroupsOfClient),

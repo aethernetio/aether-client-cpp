@@ -139,7 +139,22 @@ struct AccessCheckResult {
   bool has_access;
 };
 
+struct InboxRule {
+  std::string scope;
+  Uid source;
+  bool allowed{};
+  AE_REFLECT_MEMBERS(scope, source, allowed)
+};
+
 namespace work_reply {
+struct Inbox {
+  Uid request;
+  Uid receiver;
+  std::string error;
+  Uid parent;
+  std::int32_t depth;
+  std::vector<InboxRule> rules;
+};
 struct ProbeReport {
   ae::ProbeReport report;
 };
@@ -251,6 +266,7 @@ struct SendAccessCheckResults {
 }  // namespace work_reply
 
 using WorkReply = std::variant<
+    work_reply::Inbox,
     work_reply::ChangeParent, work_reply::ChangeAlias, work_reply::NewChildren,
     work_reply::SendAccessGroups, work_reply::SendAccessGroupForClient,
     work_reply::AddItemsToAccessGroup, work_reply::RemoveItemsFromAccessGroup,

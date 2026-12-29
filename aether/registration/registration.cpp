@@ -74,6 +74,13 @@ Registration::Registration(AeContext const& ae_context,
   assert(!parent_uid_.empty());
 
   InitConnection();
+  // The registration service may stop responding before returning the
+  // signed challenge. Until RegistrationDirect is sent there is no UID
+  // to duplicate, so the caller can safely retry discovery.
+  preflight_deadline_ = ae_context_.scheduler().DelayedTask([this]() {
+    registration_event_.Emit(Error{1});
+    Finish();
+  }, response_timeout_);
 
   server_pub_key_sub_ = client_root_api_.server_pub_key_event.Subscribe(
       [this](SignedKey const& signed_key) {
@@ -97,6 +104,7 @@ Registration::Registration(AeContext const& ae_context,
           return;
         }
         pow_params_ = params;
+        preflight_deadline_.Reset();
         aether_global_key_ = params.global_key.key;
         global_crypto_provider_.SetEncryptionKey(aether_global_key_);
         if (!expires_at_) {

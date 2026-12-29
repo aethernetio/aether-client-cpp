@@ -112,7 +112,8 @@ bool Run() {
       client.work_reply_event().Subscribe([&](WorkReply const& reply) {
         auto const* groups =
             std::get_if<work_reply::SendAccessGroupForClient>(&reply);
-        access_observed = groups && groups->uid == kTarget &&
+        if (!groups) return;
+        access_observed = groups->uid == kTarget &&
                           groups->groups == std::vector<Uid>{kBeneficiary};
       });
   DataBuffer access_packet{13};
@@ -122,7 +123,36 @@ bool Run() {
   access_packet.insert(access_packet.end(), kBeneficiary.value.begin(),
                        kBeneficiary.value.end());
   parse(access_packet);
-  return valid && replies == 2 && access_observed;
+  ApiContext inbox_call{authorized, protocol};
+  inbox_call->Inbox(kTarget, kBeneficiary, "allow", "uid", kTarget, -1);
+  DataBuffer inbox_request{73};
+  auto add_uid = [](DataBuffer& data, Uid const& uid) {
+    data.insert(data.end(), uid.value.begin(), uid.value.end());
+  };
+  add_uid(inbox_request, kTarget);
+  add_uid(inbox_request, kBeneficiary);
+  inbox_request.insert(inbox_request.end(), {5, 'a', 'l', 'l', 'o', 'w', 3, 'u', 'i', 'd'});
+  add_uid(inbox_request, kTarget);
+  inbox_request.insert(inbox_request.end(), {255, 255, 255, 255});
+  valid &= std::move(inbox_call).Pack() == inbox_request;
+  bool inbox_observed = false;
+  Subscription inbox = client.work_reply_event().Subscribe([&](WorkReply const& reply) {
+    auto const* result = std::get_if<work_reply::Inbox>(&reply);
+    inbox_observed = result && result->request == kTarget && result->receiver == kBeneficiary &&
+                     result->error.empty() && result->parent == kTarget && result->depth == 1 &&
+                     result->rules.size() == 1 && result->rules.front().scope == "uid" &&
+                     result->rules.front().source == kTarget && result->rules.front().allowed;
+  });
+  DataBuffer inbox_response{85};
+  add_uid(inbox_response, kTarget);
+  add_uid(inbox_response, kBeneficiary);
+  inbox_response.push_back(0);
+  add_uid(inbox_response, kTarget);
+  inbox_response.insert(inbox_response.end(), {1, 0, 0, 0, 1, 3, 'u', 'i', 'd'});
+  add_uid(inbox_response, kTarget);
+  inbox_response.push_back(1);
+  parse(inbox_response);
+  return valid && replies == 2 && access_observed && inbox_observed;
 }
 }  // namespace
 
