@@ -50,5 +50,7 @@ int main() {
   }
 #endif
   if (!select("service", uid, parent)) return 7;
+  if (!aether->SelectExistingClient(uid) || aether->SelectExistingClient(other) ||
+      aether->SelectExistingClient(Uid{})) return 8;
   std::cout << "PASS existing profile, repeat and strict identity checks\n";
 }

@@ -126,6 +126,19 @@ Client::ptr Aether::SelectExistingClient(std::string const& client_id,
   return client;
 }
 
+Client::ptr Aether::SelectExistingClient(Uid expected_uid) {
+  if (expected_uid.empty()) return {};
+  Client::ptr selected;
+  for (auto const& [id, stored] : clients_) {
+    auto client = FindClient(id);
+    if (!client || client->id() != id) return {};
+    if (client->uid() != expected_uid) continue;
+    if (selected) return {};
+    selected = std::move(client);
+  }
+  return selected;
+}
+
 void Aether::StoreServer(Server::ptr s) {
   s.SetFlags(ObjFlags::kUnloadedByDefault);
   servers_.insert({s->server_id, std::move(s)});

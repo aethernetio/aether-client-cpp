@@ -103,6 +103,8 @@ class Aether : public Obj {
   // unreadable or mismatched profile. Never starts or joins registration.
   [[nodiscard]] ObjPtr<Client> SelectExistingClient(
       std::string const& client_id, Uid expected_uid, Uid expected_parent_uid);
+  // Select a unique stored identity independently of its display name.
+  [[nodiscard]] ObjPtr<Client> SelectExistingClient(Uid expected_uid);
 
   void StoreServer(ObjPtr<Server> s);
   ObjPtr<Server> GetServer(ServerId server_id);
