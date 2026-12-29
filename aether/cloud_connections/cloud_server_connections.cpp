@@ -58,7 +58,14 @@ cloud_server_connections_internal::ReplicaWA::ReplicaWA(
   assert(!swas_.empty());
   for (auto* action : swas_) {
     subs_ +=
-        action->status_event().Subscribe([this](WriteAction::Status status) {
+        action->status_event().Subscribe([this, action](WriteAction::Status status) {
+          if (is_finished()) return;
+          for (auto& pending : swas_) {
+            if (pending == action) {
+              pending = nullptr;
+              break;
+            }
+          }
           switch (status) {
             case WriteAction::Status::kSuccess:
               SetStatus(status);
@@ -77,8 +84,9 @@ cloud_server_connections_internal::ReplicaWA::ReplicaWA(
   }
 }
 void cloud_server_connections_internal::ReplicaWA::Stop() noexcept {
+  if (is_finished()) return;
   for (auto* action : swas_) {
-    action->Stop();
+    if (action) action->Stop();
   }
 }
 
@@ -477,6 +485,7 @@ WriteAction& CloudServerConnections::EmptyWriteAction() {
 }
 WriteAction& CloudServerConnections::ReplicaWriteAction(
     std::vector<WriteAction*>&& swas) {
+  replica_was_.remove_if([](auto const& write) { return write.is_finished(); });
   return replica_was_.emplace_back(ae_context_, std::move(swas));
 }
 

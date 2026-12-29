@@ -16,6 +16,7 @@
 #ifndef AETHER_CLOUD_CONNECTIONS_CLOUD_SERVER_CONNECTIONS_H_
 #define AETHER_CLOUD_CONNECTIONS_CLOUD_SERVER_CONNECTIONS_H_
 
+#include <list>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -206,7 +207,8 @@ class CloudServerConnections {
 
   std::optional<cloud_server_connections_internal::EmptyConnectionsWA>
       empty_wa_;
-  std::vector<cloud_server_connections_internal::ReplicaWA> replica_was_;
+  // Pending write callbacks retain the address of their enclosing action.
+  std::list<cloud_server_connections_internal::ReplicaWA> replica_was_;
 };
 }  // namespace ae
 

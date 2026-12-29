@@ -41,6 +41,11 @@
 
 namespace ae {
 struct CloudServerConnectionsTestAccess {
+  static WriteAction& Replicate(CloudServerConnections& connections,
+                                WriteAction& first, WriteAction& second) {
+    return connections.ReplicaWriteAction({&first, &second});
+  }
+
   static bool Quarantine(CloudServerConnections& connections,
                          CloudServerConnection& server) {
     return connections.QuarantineServer(server);
@@ -144,6 +149,30 @@ void AssertCanonicalPriorities(CloudServerConnections& connections) {
     TEST_ASSERT_EQUAL_UINT(static_cast<unsigned int>(i),
                            static_cast<unsigned int>(servers[i]->priority()));
   }
+}
+
+void test_ParallelReplicaWritesKeepTheirCallbacks() {
+  auto factory = std::make_unique<CountingNullFactory>();
+  auto* raw = factory.get();
+  CloudFixture f{std::move(factory), raw, {}, 0};
+  struct Pending : WriteAction {
+    using WriteAction::WriteAction;
+    using WriteAction::SetStatus;
+  };
+  std::list<Pending> writes;
+  MultiSubscription subscriptions;
+  int successes = 0;
+  for (int i = 0; i < 64; ++i) {
+    auto& first = writes.emplace_back(f.ae_ctx);
+    auto& second = writes.emplace_back(f.ae_ctx);
+    auto& action = CloudServerConnectionsTestAccess::Replicate(*f.connections, first, second);
+    subscriptions += action.status_event().Subscribe([&](WriteAction::Status status) {
+      if (status == WriteAction::Status::kSuccess) ++successes;
+    });
+  }
+  for (auto it = writes.rbegin(); it != writes.rend(); ++it)
+    it->SetStatus(WriteAction::Status::kSuccess);
+  TEST_ASSERT_EQUAL_INT(64, successes);
 }
 
 void test_CloudQuarantineAndReleasePreserveCanonicalOrder() {
@@ -357,6 +386,7 @@ int run_test_cloud_quarantine_loop() {
   using namespace ae::test_cloud_quarantine_loop;  // NOLINT
 
   UNITY_BEGIN();
+  RUN_TEST(test_ParallelReplicaWritesKeepTheirCallbacks);
   RUN_TEST(test_CloudQuarantineAndReleasePreserveCanonicalOrder);
   RUN_TEST(test_CloudQuarantineDoesNotBusyLoop);
   RUN_TEST(test_CloudImmediateUnusableCandidatesUseQuarantinePath);
