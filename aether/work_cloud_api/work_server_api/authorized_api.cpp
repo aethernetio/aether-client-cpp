@@ -18,6 +18,10 @@
 
 namespace ae {
 
+void AuthorizedApi::SetRoomInbox(Uid const& request, std::vector<RoomInbox> const& receivers) {
+  ClientMethod<&AuthorizedApi::SetRoomInbox>(request, receivers);
+}
+
 void AuthorizedApi::Inbox(Uid const& request, Uid const& receiver,
                           std::string const& action, std::string const& scope,
                           Uid const& source, std::int32_t depth) {

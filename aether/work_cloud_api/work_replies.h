@@ -139,6 +139,12 @@ struct AccessCheckResult {
   bool has_access;
 };
 
+struct RoomInbox {
+  Uid receiver;
+  std::vector<Uid> senders;
+  AE_REFLECT_MEMBERS(receiver, senders)
+};
+
 struct InboxRule {
   std::string scope;
   Uid source;
@@ -147,6 +153,10 @@ struct InboxRule {
 };
 
 namespace work_reply {
+struct RoomInboxResult {
+  Uid request;
+  std::string error;
+};
 struct Inbox {
   Uid request;
   Uid receiver;
@@ -266,6 +276,7 @@ struct SendAccessCheckResults {
 }  // namespace work_reply
 
 using WorkReply = std::variant<
+    work_reply::RoomInboxResult,
     work_reply::Inbox,
     work_reply::ChangeParent, work_reply::ChangeAlias, work_reply::NewChildren,
     work_reply::SendAccessGroups, work_reply::SendAccessGroupForClient,

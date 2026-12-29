@@ -138,7 +138,8 @@ bool Run() {
   bool inbox_observed = false;
   Subscription inbox = client.work_reply_event().Subscribe([&](WorkReply const& reply) {
     auto const* result = std::get_if<work_reply::Inbox>(&reply);
-    inbox_observed = result && result->request == kTarget && result->receiver == kBeneficiary &&
+    if (!result) return;
+    inbox_observed = result->request == kTarget && result->receiver == kBeneficiary &&
                      result->error.empty() && result->parent == kTarget && result->depth == 1 &&
                      result->rules.size() == 1 && result->rules.front().scope == "uid" &&
                      result->rules.front().source == kTarget && result->rules.front().allowed;
@@ -152,7 +153,28 @@ bool Run() {
   add_uid(inbox_response, kTarget);
   inbox_response.push_back(1);
   parse(inbox_response);
-  return valid && replies == 2 && access_observed && inbox_observed;
+  ApiContext room_call{authorized, protocol};
+  room_call->SetRoomInbox(kTarget, {{kTarget, {kBeneficiary}}, {kBeneficiary, {kTarget}}});
+  DataBuffer room_request{74};
+  add_uid(room_request, kTarget);
+  room_request.push_back(2);
+  add_uid(room_request, kTarget);
+  room_request.push_back(1);
+  add_uid(room_request, kBeneficiary);
+  add_uid(room_request, kBeneficiary);
+  room_request.push_back(1);
+  add_uid(room_request, kTarget);
+  valid &= std::move(room_call).Pack() == room_request;
+  bool room_observed = false;
+  Subscription room = client.work_reply_event().Subscribe([&](WorkReply const& reply) {
+    auto const* result = std::get_if<work_reply::RoomInboxResult>(&reply);
+    room_observed = result && result->request == kTarget && result->error.empty();
+  });
+  DataBuffer room_response{86};
+  add_uid(room_response, kTarget);
+  room_response.push_back(0);
+  parse(room_response);
+  return valid && replies == 2 && access_observed && inbox_observed && room_observed;
 }
 }  // namespace
 

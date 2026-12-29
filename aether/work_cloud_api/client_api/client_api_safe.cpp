@@ -233,6 +233,10 @@ void ClientApiSafe::ChangeAlias(Uid const& alias) {
   work_reply_event_.Emit(work_reply::ChangeAlias{alias});
 }
 
+void ClientApiSafe::SendRoomInbox(Uid request, std::string error) {
+  work_reply_event_.Emit(work_reply::RoomInboxResult{request, std::move(error)});
+}
+
 void ClientApiSafe::SendInbox(Uid request, Uid receiver, std::string error,
                               Uid parent, std::int32_t depth, std::vector<InboxRule> rules) {
   work_reply_event_.Emit(work_reply::Inbox{request, receiver, std::move(error),

@@ -102,11 +102,12 @@ class AuthorizedApi : public DeclareApi<AuthorizedApi> {
   void GetAlias();
   void Inbox(Uid const& request, Uid const& receiver, std::string const& action,
              std::string const& scope, Uid const& source, std::int32_t depth);
+  void SetRoomInbox(Uid const& request, std::vector<RoomInbox> const& receivers);
   void SetAlias(Uid const& alias);
 
   void PublishWebRtcSession(WebRtcSession const& session);
 
-  API_LIST(METHOD(73, Inbox), METHOD(5, Client), METHOD(41, PublishWebRtcSession),
+  API_LIST(METHOD(74, SetRoomInbox), METHOD(73, Inbox), METHOD(5, Client), METHOD(41, PublishWebRtcSession),
            METHOD(3, BackId),
            METHOD(37, SendMulticast),
            METHOD(39, SendMessageWithResult),
