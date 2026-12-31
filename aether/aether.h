@@ -96,6 +96,11 @@ class Aether : public Obj {
 
   ObjPtr<Client> CreateClient(ClientConfig const& config,
                               std::string const& client_id);
+  // Install a profile whose file and environment have already been validated.
+  // Only an empty SDK client store is accepted. The caller saves the domain.
+  [[nodiscard]] ObjPtr<Client> ImportClientConfig(
+      ClientConfig const& config, std::string const& client_id,
+      Uid expected_uid, Uid expected_parent_uid);
   SelectClientAction& SelectClient(Uid parent_uid,
                                    std::string const& client_id);
 

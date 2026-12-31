@@ -3,6 +3,7 @@
 #include "aether-objects/domain_storage/ram_domain_storage.h"
 #include "aether-objects/obj/domain.h"
 #include "aether/aether.h"
+#include "aether/adapter_registry.h"
 #include "aether/client.h"
 #include "aether/crypto/key_gen.h"
 #include "aether/env.h"
@@ -29,7 +30,19 @@ int main() {
   config.uid = uid;
   config.ephemeral_uid = Uid{{4}};
   if (!CryptoSyncKeygen(config.master_key)) return 2;
+#if AE_CRYPTO_SYNC == AE_CHACHA20_POLY1305
+  aether->adapter_registry = AdapterRegistry::ptr::Create(CreateWith{domain});
+  config.cloud.push_back({21, {Endpoint{{IpV4Addr{{127, 0, 0, 1}}, 9023},
+                                        Protocol::kWebSocketSecure}}});
+  if (aether->ImportClientConfig(config, "service", other, parent)) return 8;
+  config.cloud.push_back(config.cloud.front());
+  if (aether->ImportClientConfig(config, "service", uid, parent)) return 9;
+  config.cloud.pop_back();
+  auto stored = aether->ImportClientConfig(config, "service", uid, parent);
+  if (aether->ImportClientConfig(config, "duplicate", uid, parent)) return 10;
+#else
   auto stored = aether->CreateClient(config, "service");
+#endif
   if (!stored) return 3;
   auto selected = select("service", uid, parent);
   if (!selected || selected->uid() != uid || selected->parent_uid() != parent ||

@@ -16,10 +16,12 @@
 
 #include "aether/aether.h"
 
+#include <set>
 #include <utility>
 
 #include "aether-objects/obj/obj_ptr.h"
 #include "aether/client.h"
+#include "aether/crypto/crypto_definitions.h"
 #include "aether/registration_cloud.h"
 #include "aether/server.h"
 
@@ -137,6 +139,34 @@ Client::ptr Aether::SelectExistingClient(Uid expected_uid) {
     selected = std::move(client);
   }
   return selected;
+}
+
+Client::ptr Aether::ImportClientConfig(ClientConfig const& config,
+                                       std::string const& client_id,
+                                       Uid expected_uid,
+                                       Uid expected_parent_uid) {
+  if (kDefaultCryptoLibProfile != CryptoLib::kSodiumLib ||
+      client_id.empty() || expected_uid.empty() || expected_parent_uid.empty() ||
+      config.uid != expected_uid || config.parent_uid != expected_parent_uid ||
+      config.ephemeral_uid.empty() || config.cloud.empty() ||
+      config.master_key.Index() != CryptoKeyType::kSodiumChacha20Poly1305 ||
+      !clients_.empty() || !servers_.empty() || !select_client_actions_.empty()) {
+    return {};
+  }
+#if AE_SUPPORT_REGISTRATION
+  if (!registrations_.empty()) return {};
+#endif
+  std::set<ServerId> ids;
+  for (auto const& server : config.cloud) {
+    if (server.endpoints.empty() || !ids.insert(server.id).second) return {};
+    for (auto const& signing_key : server.signing_keys) {
+      if (signing_key.key.Index() != CryptoKeyType::kSodiumSignPublic ||
+          signing_key.sign.Index() != SignatureMethod::kEd25519) {
+        return {};
+      }
+    }
+  }
+  return CreateClient(config, client_id);
 }
 
 void Aether::StoreServer(Server::ptr s) {
