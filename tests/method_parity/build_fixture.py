@@ -19,7 +19,7 @@ def main():
     includes = [sdk]
     for name, fingerprint, relative in (
         ("aether-miscpp", "ee21", "src"), ("aether-objects", "30ce", "src"),
-        ("aether-tele", "c00a", "src"), ("ae-numeric", "8a5f", ""),
+        ("aether-tele", "c00a", "src"), ("ae-numeric", "8793", ""),
         ("etl", "f551", "include"), ("stdexec", "d945", "include"),
         ("gcem", "6e67", "include"), ("libsodium", "3132", "src/libsodium/include"),
     ):

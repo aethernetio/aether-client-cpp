@@ -235,7 +235,7 @@ endif()
 CPMAddPackage(
   NAME ae-numeric
   GIT_REPOSITORY "https://github.com/aethernetio/aethernet-numeric.git"
-  GIT_TAG "d5969e7a50f1fbbf0a195bb8b256ad0c9c15115c"
+  GIT_TAG "40ddcb817616d79d9d53bc0e38b95ce4f5d5086e"
   OPTIONS "AE_NUMERIC_INSTALL ${AE_INSTALL}" "AE_BUILD_TESTS OFF"
   EXCLUDE_FROM_ALL FALSE
 )
